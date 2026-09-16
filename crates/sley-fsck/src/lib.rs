@@ -1,18 +1,28 @@
-use sley_config::GitConfig;
-use sley_core::{GitError, ObjectFormat, ObjectId, Result};
+use sley_config::{GitConfig, read_repo_config};
+use sley_core::{CancelFlag, GitError, ObjectFormat, ObjectId, Result, cancelled_io_error};
+use sley_formats::{CommitGraph, CommitGraphEntry};
+use sley_index::{CacheTree, read_repository_index, repository_index_path};
 use sley_object::{Commit, EncodedObject, ObjectType, Tag, TreeEntries};
-use sley_odb::ObjectReader;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use sley_odb::{FileObjectDatabase, LooseObjectStore, ObjectReader, repository_common_dir};
+use sley_pack::{
+    MultiPackIndex, PackIndex, PackMtimes, PackReadLimits, PackReadSource, PackReverseIndex,
+    verify_pack_source,
+};
+use sley_refs::{FileRefStore, RawRef, Ref, RefTarget};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 mod connectivity;
 pub mod content;
 
 pub use connectivity::{
     ConnectivityOptions, FsckFinding, FsckFindings, FsckRef, FsckRefTarget, FsckSeverity,
-    check_connectivity, check_refs,
+    check_connectivity, check_refs, check_refs_with_cancel,
 };
 pub use content::SeverityConfig;
 
@@ -306,6 +316,983 @@ impl FsckReport {
     }
 }
 
+/// Result of checking an on-disk repository with [`check_repository`].
+///
+/// The object report contains identity, content, and connectivity findings.
+/// Reference findings cover direct and symbolic refs, while storage errors
+/// cover loose objects, pack/index pairs, MIDX files, and commit-graph files.
+#[derive(Debug, Default)]
+pub struct RepositoryCheckReport {
+    pub object_report: FsckReport,
+    pub reference_findings: FsckFindings,
+    pub storage_errors: Vec<String>,
+}
+
+impl RepositoryCheckReport {
+    /// Return `true` when all repository integrity checks passed.
+    pub fn is_ok(&self) -> bool {
+        self.object_report.is_ok()
+            && self.reference_findings.is_ok()
+            && self.storage_errors.is_empty()
+    }
+}
+
+/// Cooperative cancellation and deadline controls for
+/// [`check_repository_with_options`].
+///
+/// `cancel` is polled between potentially expensive operations. A deadline is
+/// monotonic and has no effect on a filesystem call already in progress.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RepositoryCheckOptions<'a> {
+    /// Cancellation source shared with the embedding operation.
+    pub cancel: CancelFlag<'a>,
+    /// Monotonic deadline checked between object and storage operations.
+    pub deadline: Option<Instant>,
+}
+
+impl RepositoryCheckOptions<'_> {
+    fn checkpoint(self) -> Result<()> {
+        self.cancel.check()?;
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(GitError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// Check an on-disk repository without invoking an external Git executable.
+pub fn check_repository(git_dir: &Path, format: ObjectFormat) -> Result<RepositoryCheckReport> {
+    check_repository_with_options(git_dir, format, RepositoryCheckOptions::default())
+}
+
+/// Check an on-disk repository with cooperative cancellation.
+///
+/// Cancellation is observed between object, reference, pack, MIDX, and
+/// commit-graph operations. It cannot interrupt a filesystem call already in
+/// progress.
+pub fn check_repository_with_options(
+    git_dir: &Path,
+    format: ObjectFormat,
+    options: RepositoryCheckOptions<'_>,
+) -> Result<RepositoryCheckReport> {
+    if !git_dir.is_dir() {
+        return Err(GitError::InvalidPath(format!(
+            "repository directory does not exist: {}",
+            git_dir.display()
+        )));
+    }
+    options.checkpoint()?;
+    let config = match read_repo_config(git_dir, None) {
+        Ok(config) => config,
+        Err(_) if !git_dir.join("config").exists() => GitConfig::default(),
+        Err(error) => return Err(error),
+    };
+    let policy =
+        FsckPolicy::from_config(&config, FsckConfigKind::Standalone, format, git_dir, true)?;
+    let has_promisor_remote = repository_has_promisor_remote(&config);
+    let db = FileObjectDatabase::from_git_dir(git_dir, format)
+        .with_promisor_remote_present(has_promisor_remote);
+    let head_path = git_dir.join("HEAD");
+    let head = fs::symlink_metadata(&head_path)?;
+    if !head.is_file() && !head.file_type().is_symlink() {
+        return Err(GitError::InvalidPath(format!(
+            "repository HEAD is not a file: {}",
+            head_path.display()
+        )));
+    }
+    if !db.objects_dir().is_dir() {
+        return Err(GitError::InvalidPath(format!(
+            "repository object directory is missing: {}",
+            db.objects_dir().display()
+        )));
+    }
+    let refs_dir = repository_common_dir(git_dir).join("refs");
+    if !refs_dir.is_dir() {
+        return Err(GitError::InvalidPath(format!(
+            "repository reference directory is missing: {}",
+            refs_dir.display()
+        )));
+    }
+    let object_ids = db.object_ids()?;
+    options.checkpoint()?;
+    let raw_refs = FileRefStore::new(git_dir, format).list_all_refs_for_fsck()?;
+    let mut malformed_refs = Vec::new();
+    let refs = raw_refs
+        .into_iter()
+        .filter_map(|raw: RawRef| match raw.target {
+            Ok(target) => Some(Ref {
+                name: raw.name,
+                target,
+            }),
+            Err(error) => {
+                malformed_refs.push(format!("reference {} is invalid: {error}", raw.name));
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let by_name = refs
+        .iter()
+        .map(|reference| (reference.name.as_str(), &reference.target))
+        .collect::<HashMap<_, _>>();
+    let fsck_refs = refs
+        .iter()
+        .filter_map(|reference| {
+            // An unborn HEAD is valid for an empty repository. Other
+            // unresolved symbolic refs remain integrity failures.
+            if reference.name == "HEAD"
+                && matches!(
+                    &reference.target,
+                    RefTarget::Symbolic(name)
+                        if name.starts_with("refs/heads/") && !by_name.contains_key(name.as_str())
+                )
+            {
+                return None;
+            }
+            Some(FsckRef {
+                name: reference.name.clone(),
+                target: match &reference.target {
+                    RefTarget::Direct(oid) => FsckRefTarget::Direct(*oid),
+                    RefTarget::Symbolic(name) => FsckRefTarget::Symbolic(name.clone()),
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    let reader = DeadlineReader { db: &db, options };
+    let reference_findings =
+        check_refs_with_cancel(&reader, format, &fsck_refs, || options.checkpoint())?;
+    let store = FileRefStore::new(git_dir, format);
+    let mut reflog_roots = Vec::new();
+    let mut reflog_errors = Vec::new();
+    for name in store.list_reflog_names()? {
+        options.checkpoint()?;
+        match store.read_reflog(&name) {
+            Ok(entries) => {
+                for entry in entries {
+                    options.checkpoint()?;
+                    for oid in [entry.old_oid, entry.new_oid] {
+                        if oid.is_null() {
+                            continue;
+                        }
+                        if reader.contains(&oid)? {
+                            reflog_roots.push(oid);
+                        } else if !reader.is_promised_object(&oid) {
+                            reflog_errors
+                                .push(format!("reflog {name} references missing object {oid}"));
+                        }
+                    }
+                }
+            }
+            Err(error) => reflog_errors.push(format!("reflog {name} is invalid: {error}")),
+        }
+    }
+    let mut roots = reflog_roots;
+    for reference in &refs {
+        options.checkpoint()?;
+        if let Some(oid) = resolve_repository_ref(&reference.target, &by_name)
+            && reader.contains(&oid)?
+        {
+            roots.push(oid);
+        }
+    }
+    let mut storage_errors = malformed_refs;
+    storage_errors.extend(reflog_errors);
+    collect_index_roots(
+        &db,
+        format,
+        git_dir,
+        options,
+        &mut roots,
+        &mut storage_errors,
+    )?;
+    storage_errors.extend(verify_repository_storage(&db, format, options)?);
+    let object_report = fsck_objects_with_options_and_cancel(
+        &reader,
+        format,
+        roots,
+        object_ids,
+        FsckOptions {
+            severity: policy.severity,
+            skip_objects: policy.skip_objects,
+            check_content: true,
+            ..FsckOptions::default()
+        },
+        || options.checkpoint(),
+    )?;
+    for reference in &refs {
+        options.checkpoint()?;
+        let Some(oid) = resolve_repository_ref(&reference.target, &by_name) else {
+            continue;
+        };
+        if !is_branch_ref(&reference.name) {
+            continue;
+        }
+        match reader.read_object(&oid) {
+            Ok(object) if object.object_type != ObjectType::Commit => {
+                storage_errors.push(format!(
+                    "reference {} does not point to a commit",
+                    reference.name
+                ));
+            }
+            Ok(_) | Err(GitError::NotFound(_)) => {}
+            Err(GitError::Cancelled) => return Err(GitError::Cancelled),
+            Err(_) => {}
+        }
+    }
+    if config.get_bool("core", None, "commitGraph").unwrap_or(true) {
+        verify_repository_commit_graph(&db, &reader, format, options, &mut storage_errors)?;
+    }
+    if config
+        .get_bool("core", None, "multiPackIndex")
+        .unwrap_or(true)
+    {
+        verify_repository_midx(&db, format, options, &mut storage_errors)?;
+        for alternate in db.alternate_object_dirs() {
+            options.checkpoint()?;
+            let alternate_db = FileObjectDatabase::new(alternate.clone(), format);
+            verify_repository_midx(&alternate_db, format, options, &mut storage_errors)?;
+        }
+    }
+    storage_errors.sort();
+    Ok(RepositoryCheckReport {
+        object_report,
+        reference_findings,
+        storage_errors,
+    })
+}
+
+struct DeadlineReader<'db, 'cancel> {
+    db: &'db FileObjectDatabase,
+    options: RepositoryCheckOptions<'cancel>,
+}
+
+impl ObjectReader for DeadlineReader<'_, '_> {
+    fn read_object(&self, oid: &ObjectId) -> Result<Arc<EncodedObject>> {
+        self.options.checkpoint()?;
+        self.db.read_object(oid)
+    }
+
+    fn contains(&self, oid: &ObjectId) -> Result<bool> {
+        self.options.checkpoint()?;
+        self.db.contains(oid)
+    }
+
+    fn is_shallow_graft(&self, oid: &ObjectId) -> bool {
+        self.db.is_shallow_graft(oid)
+    }
+
+    fn has_shallow_grafts(&self) -> bool {
+        self.db.has_shallow_grafts()
+    }
+
+    fn is_promised_object(&self, oid: &ObjectId) -> bool {
+        self.db.is_promised_object(oid)
+    }
+}
+
+struct DeadlinePackSource<'cancel> {
+    file: fs::File,
+    options: RepositoryCheckOptions<'cancel>,
+}
+
+impl DeadlinePackSource<'_> {
+    fn checkpoint(&self) -> io::Result<()> {
+        self.options.checkpoint().map_err(|_| cancelled_io_error())
+    }
+}
+
+impl PackReadSource for DeadlinePackSource<'_> {
+    fn len(&self) -> io::Result<u64> {
+        self.checkpoint()?;
+        self.file.metadata().map(|metadata| metadata.len())
+    }
+
+    fn poll(&self) -> sley_core::Result<()> {
+        self.options.checkpoint()
+    }
+
+    #[cfg(unix)]
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        self.checkpoint()?;
+        let result = std::os::unix::fs::FileExt::read_at(&self.file, buffer, offset);
+        self.checkpoint()?;
+        result
+    }
+
+    #[cfg(windows)]
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        self.checkpoint()?;
+        let result = std::os::windows::fs::FileExt::seek_read(&self.file, buffer, offset);
+        self.checkpoint()?;
+        result
+    }
+}
+
+fn repository_has_promisor_remote(config: &GitConfig) -> bool {
+    config.get("extensions", None, "partialclone").is_some()
+        || config.sections.iter().any(|section| {
+            section.name.eq_ignore_ascii_case("remote")
+                && config
+                    .get_bool("remote", section.subsection.as_deref(), "promisor")
+                    .unwrap_or(false)
+        })
+}
+
+fn verify_loose_object_paths(
+    objects_dir: &Path,
+    options: RepositoryCheckOptions<'_>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    for entry in fs::read_dir(objects_dir)? {
+        options.checkpoint()?;
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.len() != 2 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        if !fs::metadata(entry.path())?.is_dir() {
+            errors.push(format!(
+                "loose object bucket is not a directory: {}",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+fn collect_index_roots(
+    db: &FileObjectDatabase,
+    format: ObjectFormat,
+    git_dir: &Path,
+    options: RepositoryCheckOptions<'_>,
+    roots: &mut Vec<ObjectId>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let mut indexes = vec![(repository_index_path(git_dir), git_dir.to_path_buf())];
+    let worktrees = repository_common_dir(git_dir).join("worktrees");
+    match fs::read_dir(worktrees) {
+        Ok(entries) => {
+            let mut linked = Vec::new();
+            for entry in entries {
+                options.checkpoint()?;
+                let path = entry?.path();
+                if fs::metadata(&path)?.is_dir() {
+                    linked.push(path);
+                }
+            }
+            linked.sort();
+            for worktree in linked {
+                let index_path = worktree.join("index");
+                if index_path.try_exists()? {
+                    indexes.push((index_path, worktree));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for (index_path, index_git_dir) in indexes {
+        options.checkpoint()?;
+        if !index_path.try_exists()? {
+            continue;
+        }
+        let index = match read_repository_index(&index_git_dir, format) {
+            Ok(index) => index,
+            Err(error) => {
+                errors.push(format!(
+                    "index {} failed verification: {error}",
+                    index_path.display()
+                ));
+                continue;
+            }
+        };
+        for entry in &index.entries {
+            options.checkpoint()?;
+            if entry.mode == 0o160000 {
+                continue;
+            }
+            if db.contains(&entry.oid)? {
+                roots.push(entry.oid);
+            } else if !db.is_promised_object(&entry.oid) {
+                errors.push(format!(
+                    "index {} references missing object {}",
+                    index_path.display(),
+                    entry.oid
+                ));
+            }
+        }
+        match index.cache_tree(format) {
+            Ok(Some(cache_tree)) => {
+                verify_index_cache_tree(db, &cache_tree, &index_path, options, roots, errors)?;
+            }
+            Ok(None) => {}
+            Err(error) => errors.push(format!(
+                "index {} cache-tree failed verification: {error}",
+                index_path.display()
+            )),
+        }
+    }
+    Ok(())
+}
+
+fn verify_index_cache_tree(
+    db: &FileObjectDatabase,
+    node: &CacheTree,
+    index_path: &Path,
+    options: RepositoryCheckOptions<'_>,
+    roots: &mut Vec<ObjectId>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    options.checkpoint()?;
+    if node.entry_count >= 0
+        && let Some(oid) = &node.oid
+    {
+        match db.read_object(oid) {
+            Ok(object) if object.object_type == ObjectType::Tree => roots.push(*oid),
+            Ok(_) => errors.push(format!(
+                "index {} cache-tree object {} is not a tree",
+                index_path.display(),
+                oid
+            )),
+            Err(_) if db.is_promised_object(oid) => {}
+            Err(error) => errors.push(format!(
+                "index {} cache-tree references missing object {}: {error}",
+                index_path.display(),
+                oid
+            )),
+        }
+    }
+    for child in &node.subtrees {
+        verify_index_cache_tree(db, &child.tree, index_path, options, roots, errors)?;
+    }
+    Ok(())
+}
+
+fn resolve_repository_ref<'a>(
+    target: &'a RefTarget,
+    by_name: &HashMap<&str, &'a RefTarget>,
+) -> Option<ObjectId> {
+    let mut current = target;
+    for _ in 0..5 {
+        match current {
+            RefTarget::Direct(oid) => return Some(*oid),
+            RefTarget::Symbolic(name) => current = by_name.get(name.as_str()).copied()?,
+        }
+    }
+    None
+}
+
+fn is_branch_ref(name: &str) -> bool {
+    name == "HEAD" || name.starts_with("refs/heads/")
+}
+
+fn verify_repository_storage(
+    db: &FileObjectDatabase,
+    format: ObjectFormat,
+    options: RepositoryCheckOptions<'_>,
+) -> Result<Vec<String>> {
+    let mut errors = Vec::new();
+    let primary_objects_dir = db.objects_dir();
+    let mut object_dirs = Vec::with_capacity(1 + db.alternate_object_dirs().len());
+    object_dirs.push(primary_objects_dir.to_path_buf());
+    object_dirs.extend(db.alternate_object_dirs().iter().cloned());
+    for objects_dir in object_dirs {
+        options.checkpoint()?;
+        if !objects_dir.is_dir() {
+            if objects_dir != primary_objects_dir {
+                errors.push(format!(
+                    "alternate object directory is missing: {}",
+                    objects_dir.display()
+                ));
+            }
+            continue;
+        }
+        verify_loose_object_paths(&objects_dir, options, &mut errors)?;
+        let loose = LooseObjectStore::new(&objects_dir, format);
+        for oid in loose.object_ids()? {
+            options.checkpoint()?;
+            if let Some(verdict) = loose.verify_object(&oid, &oid.to_string())?
+                && verdict != sley_odb::LooseObjectIntegrity::Ok
+            {
+                errors.push(format!(
+                    "loose object {oid} failed integrity check: {verdict:?}"
+                ));
+            }
+        }
+        verify_pack_directory(&objects_dir.join("pack"), format, options, &mut errors)?;
+    }
+    Ok(errors)
+}
+
+fn verify_pack_directory(
+    pack_dir: &Path,
+    format: ObjectFormat,
+    options: RepositoryCheckOptions<'_>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    if !pack_dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(pack_dir)? {
+        options.checkpoint()?;
+        let path = entry?.path();
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("pack") => {
+                let index_path = path.with_extension("idx");
+                let index = match fs::read(&index_path)
+                    .map_err(GitError::from)
+                    .and_then(|bytes| PackIndex::parse(&bytes, format))
+                {
+                    Ok(index) => index,
+                    Err(error) => {
+                        errors.push(format!(
+                            "pack index {} failed verification: {error}",
+                            index_path.display()
+                        ));
+                        continue;
+                    }
+                };
+                // Delta copies can expand far beyond the compressed pack size.
+                // Bound the cache, not the size of an otherwise valid object.
+                let limits = PackReadLimits {
+                    max_materialized_bytes: usize::MAX,
+                    max_cached_bytes: 16 * 1024 * 1024,
+                    max_delta_depth: index.entries.len(),
+                };
+                let verification = match fs::File::open(&path)
+                    .map_err(GitError::from)
+                    .map(|file| DeadlinePackSource { file, options })
+                    .and_then(|source| {
+                        verify_pack_source(source, format, &index, limits, options.cancel)
+                    }) {
+                    Ok(verification) => verification,
+                    Err(GitError::Cancelled) => return Err(GitError::Cancelled),
+                    Err(error) => {
+                        errors.push(format!(
+                            "pack {} failed verification: {error}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                if verification.checksum != index.pack_checksum {
+                    errors.push(format!(
+                        "pack/index mismatch for {}",
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_default()
+                    ));
+                }
+                let object_count = verification.entries.len();
+                let rev_path = path.with_extension("rev");
+                if rev_path.exists() {
+                    match fs::read(&rev_path)
+                        .map_err(GitError::from)
+                        .and_then(|bytes| PackReverseIndex::parse(&bytes, format, object_count))
+                    {
+                        Ok(rev)
+                            if rev.pack_checksum == verification.checksum
+                                && rev.positions.iter().zip(&verification.entries).all(
+                                    |(position, entry)| {
+                                        index
+                                            .entries
+                                            .get(*position as usize)
+                                            .is_some_and(|indexed| indexed.offset == entry.offset)
+                                    },
+                                ) => {}
+                        Ok(_) => errors.push(format!(
+                            "pack reverse index mismatch for {}",
+                            rev_path.display()
+                        )),
+                        Err(error) => errors.push(format!(
+                            "pack reverse index {} failed verification: {error}",
+                            rev_path.display()
+                        )),
+                    }
+                }
+                let mtimes_path = path.with_extension("mtimes");
+                if mtimes_path.exists() {
+                    match fs::read(&mtimes_path)
+                        .map_err(GitError::from)
+                        .and_then(|bytes| PackMtimes::parse(&bytes, format, object_count))
+                    {
+                        Ok(mtimes) if mtimes.pack_checksum == verification.checksum => {}
+                        Ok(_) => errors.push(format!(
+                            "pack mtimes sidecar mismatch for {}",
+                            mtimes_path.display()
+                        )),
+                        Err(error) => errors.push(format!(
+                            "pack mtimes sidecar {} failed verification: {error}",
+                            mtimes_path.display()
+                        )),
+                    }
+                }
+            }
+            Some("idx") if !path.with_extension("pack").exists() => {
+                errors.push(format!("pack index has no pack file: {}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn verify_repository_midx(
+    db: &FileObjectDatabase,
+    format: ObjectFormat,
+    options: RepositoryCheckOptions<'_>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    options.checkpoint()?;
+    let path = db.objects_dir().join("pack").join("multi-pack-index");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            verify_incremental_midx_stack(&path, format, options, errors)?;
+            return Ok(());
+        }
+        Err(error) => {
+            errors.push(format!(
+                "multi-pack-index {} could not be read: {error}",
+                path.display()
+            ));
+            return Ok(());
+        }
+    };
+    let midx = match MultiPackIndex::parse(&bytes, format) {
+        Ok(midx) => midx,
+        Err(error) => {
+            errors.push(format!(
+                "multi-pack-index {} failed verification: {error}",
+                path.display()
+            ));
+            return Ok(());
+        }
+    };
+    let mut pack_indexes = Vec::with_capacity(midx.pack_names.len());
+    for pack_name in &midx.pack_names {
+        options.checkpoint()?;
+        let index_path = db.objects_dir().join("pack").join(pack_name);
+        let map = match fs::read(&index_path)
+            .map_err(GitError::from)
+            .and_then(|bytes| PackIndex::parse(&bytes, format))
+        {
+            Ok(index) => index
+                .entries
+                .into_iter()
+                .map(|entry| (entry.oid, entry.offset))
+                .collect::<HashMap<_, _>>(),
+            Err(error) => {
+                errors.push(format!(
+                    "multi-pack-index pack index {} failed verification: {error}",
+                    index_path.display()
+                ));
+                HashMap::new()
+            }
+        };
+        pack_indexes.push(map);
+    }
+    for object in &midx.objects {
+        options.checkpoint()?;
+        let Some(pack_index) = pack_indexes.get(object.pack_int_id as usize) else {
+            errors.push(format!(
+                "multi-pack-index object {} has invalid pack id {}",
+                object.oid, object.pack_int_id
+            ));
+            continue;
+        };
+        match pack_index.get(&object.oid) {
+            Some(offset) if *offset == object.offset => {}
+            Some(offset) => errors.push(format!(
+                "multi-pack-index offset mismatch for {}: {} != {}",
+                object.oid, object.offset, offset
+            )),
+            None => errors.push(format!(
+                "multi-pack-index object {} is absent from its pack index",
+                object.oid
+            )),
+        }
+    }
+    verify_incremental_midx_stack(&path, format, options, errors)?;
+    Ok(())
+}
+fn verify_incremental_midx_stack(
+    main_path: &Path,
+    format: ObjectFormat,
+    options: RepositoryCheckOptions<'_>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let Some(dir) = main_path
+        .parent()
+        .map(|path| path.join("multi-pack-index.d"))
+    else {
+        return Ok(());
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        options.checkpoint()?;
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("midx") {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                errors.push(format!(
+                    "multi-pack-index {} could not be read: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let midx = match MultiPackIndex::parse(&bytes, format) {
+            Ok(midx) => midx,
+            Err(error) => {
+                errors.push(format!(
+                    "multi-pack-index {} failed verification: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        for pack_name in &midx.pack_names {
+            options.checkpoint()?;
+            let pack_path = main_path.parent().unwrap_or(Path::new(".")).join(pack_name);
+            if !pack_path.exists() {
+                errors.push(format!(
+                    "multi-pack-index references missing {}",
+                    pack_path.display()
+                ));
+            }
+        }
+        verify_midx_pack_mappings(
+            &midx,
+            main_path.parent().unwrap_or(Path::new(".")),
+            format,
+            options,
+            errors,
+        )?;
+    }
+    Ok(())
+}
+fn verify_midx_pack_mappings(
+    midx: &MultiPackIndex,
+    pack_dir: &Path,
+    format: ObjectFormat,
+    options: RepositoryCheckOptions<'_>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let mut pack_indexes = Vec::with_capacity(midx.pack_names.len());
+    for pack_name in &midx.pack_names {
+        options.checkpoint()?;
+        let path = pack_dir.join(pack_name);
+        let map = match fs::read(&path)
+            .map_err(GitError::from)
+            .and_then(|bytes| PackIndex::parse(&bytes, format))
+        {
+            Ok(index) => index
+                .entries
+                .into_iter()
+                .map(|entry| (entry.oid, entry.offset))
+                .collect::<HashMap<_, _>>(),
+            Err(error) => {
+                errors.push(format!(
+                    "multi-pack-index pack index {} failed verification: {error}",
+                    path.display()
+                ));
+                HashMap::new()
+            }
+        };
+        pack_indexes.push(map);
+    }
+    for object in &midx.objects {
+        options.checkpoint()?;
+        let Some(pack_index) = pack_indexes.get(object.pack_int_id as usize) else {
+            errors.push(format!(
+                "multi-pack-index object {} has invalid pack id {}",
+                object.oid, object.pack_int_id
+            ));
+            continue;
+        };
+        match pack_index.get(&object.oid) {
+            Some(offset) if *offset == object.offset => {}
+            Some(offset) => errors.push(format!(
+                "multi-pack-index offset mismatch for {}: {} != {}",
+                object.oid, object.offset, offset
+            )),
+            None => errors.push(format!(
+                "multi-pack-index object {} is absent from its pack index",
+                object.oid
+            )),
+        }
+    }
+    Ok(())
+}
+
+fn verify_repository_commit_graph(
+    db: &FileObjectDatabase,
+    reader: &DeadlineReader<'_, '_>,
+    format: ObjectFormat,
+    options: RepositoryCheckOptions<'_>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    options.checkpoint()?;
+    let object_dir = db.objects_dir();
+    let single = object_dir.join("info").join("commit-graph");
+    if single.exists() {
+        match fs::read(&single)
+            .map_err(GitError::from)
+            .and_then(|bytes| CommitGraph::parse(&bytes, format))
+        {
+            Ok(graph) => verify_graph_objects(reader, &graph, &[], options, errors)?,
+            Err(error) => errors.push(format!(
+                "commit-graph {} failed verification: {error}",
+                single.display()
+            )),
+        }
+        return Ok(());
+    }
+    let chain = object_dir
+        .join("info")
+        .join("commit-graphs")
+        .join("commit-graph-chain");
+    if !chain.exists() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(&chain)?;
+    options.checkpoint()?;
+    let hashes = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| ObjectId::from_hex(format, line.trim()))
+        .collect::<Result<Vec<_>>>()?;
+    if hashes.is_empty() {
+        errors.push(format!("commit-graph chain is empty: {}", chain.display()));
+        return Ok(());
+    }
+    let mut prior_commits = Vec::new();
+    for (index, expected) in hashes.iter().enumerate() {
+        options.checkpoint()?;
+        let path = chain
+            .parent()
+            .unwrap_or(object_dir)
+            .join(format!("graph-{expected}.graph"));
+        let graph = match fs::read(&path)
+            .map_err(GitError::from)
+            .and_then(|bytes| CommitGraph::parse(&bytes, format))
+        {
+            Ok(graph) => graph,
+            Err(error) => {
+                errors.push(format!(
+                    "commit-graph {} failed verification: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if graph.checksum != *expected
+            || graph.base_graph_count as usize > index
+            || graph.base_graphs.len() != graph.base_graph_count as usize
+            || (!graph.base_graphs.is_empty()
+                && graph.base_graphs != hashes[index - graph.base_graphs.len()..index])
+        {
+            errors.push(format!(
+                "commit-graph chain does not match: {}",
+                path.display()
+            ));
+        }
+        verify_graph_objects(reader, &graph, &prior_commits, options, errors)?;
+        prior_commits.extend(graph.commits);
+    }
+    Ok(())
+}
+
+fn verify_graph_objects<R: ObjectReader>(
+    reader: &R,
+    graph: &CommitGraph,
+    prior_commits: &[CommitGraphEntry],
+    options: RepositoryCheckOptions<'_>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let mut all_commits = prior_commits.to_vec();
+    all_commits.extend(graph.commits.iter().cloned());
+    let generations = all_commits
+        .iter()
+        .map(|entry| entry.generation)
+        .collect::<Vec<_>>();
+    for (index, entry) in graph.commits.iter().enumerate() {
+        options.checkpoint()?;
+        for parent in entry.parent_indices() {
+            let Ok(parent_index) = usize::try_from(parent) else {
+                errors.push(format!(
+                    "commit-graph parent position overflows usize {}",
+                    entry.oid
+                ));
+                continue;
+            };
+            if let Some(&parent_generation) = generations.get(parent_index)
+                && entry.generation <= parent_generation
+            {
+                errors.push(format!(
+                    "commit-graph generation is not newer than parent {}",
+                    entry.oid
+                ));
+            }
+        }
+        if index > 0 && graph.commits[index - 1].oid >= entry.oid {
+            errors.push(format!(
+                "commit-graph object ids are not strictly sorted at {}",
+                entry.oid
+            ));
+        }
+    }
+    for entry in &graph.commits {
+        options.checkpoint()?;
+        match reader.read_object(&entry.oid) {
+            Ok(object) if object.object_type == ObjectType::Commit => {
+                let commit = match Commit::parse_ref(graph.format, &object.body) {
+                    Ok(commit) => commit,
+                    Err(error) => {
+                        errors.push(format!(
+                            "commit-graph object {} is not a valid commit: {error}",
+                            entry.oid
+                        ));
+                        continue;
+                    }
+                };
+                let parent_count_matches = commit.parents.len() == entry.parents.len();
+                let parents_match = if graph.base_graph_count == 0 {
+                    graph
+                        .parent_oids(entry)
+                        .map(|parents| parents.eq(commit.parents.iter().copied()))
+                        .unwrap_or(false)
+                } else {
+                    parent_count_matches
+                };
+                let commit_time_matches = commit
+                    .committer_signature()
+                    .is_some_and(|signature| signature.time.seconds as u64 == entry.commit_time);
+                if commit.tree != entry.tree || !parents_match || !commit_time_matches {
+                    errors.push(format!(
+                        "commit-graph entry does not match object {}",
+                        entry.oid
+                    ));
+                }
+            }
+            Ok(_) => errors.push(format!("commit-graph entry is not a commit {}", entry.oid)),
+            Err(error) => errors.push(format!(
+                "commit-graph object {} is missing: {error}",
+                entry.oid
+            )),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct FsckOptions {
     pub report_dangling: bool,
@@ -345,12 +1332,6 @@ impl Default for FsckOptions {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ObjectLink {
-    object_type: ObjectType,
-    oid: ObjectId,
-}
-
 pub fn fsck_objects<R, I, J>(
     reader: &R,
     format: ObjectFormat,
@@ -377,6 +1358,29 @@ where
     I: IntoIterator<Item = ObjectId>,
     J: IntoIterator<Item = ObjectId>,
 {
+    fsck_objects_with_options_and_cancel(reader, format, roots, object_ids, options, || Ok(()))
+        .unwrap_or_else(|error| FsckReport {
+            issues: vec![FsckIssue::error(error.to_string())],
+            error_bits: ERROR_OBJECT,
+            ..FsckReport::default()
+        })
+}
+
+/// Object fsck with a cancellation checkpoint polled between object walks.
+pub fn fsck_objects_with_options_and_cancel<R, I, J, F>(
+    reader: &R,
+    format: ObjectFormat,
+    roots: I,
+    object_ids: J,
+    options: FsckOptions,
+    mut checkpoint: F,
+) -> Result<FsckReport>
+where
+    R: ObjectReader,
+    I: IntoIterator<Item = ObjectId>,
+    J: IntoIterator<Item = ObjectId>,
+    F: FnMut() -> Result<()>,
+{
     let mut checker = FsckChecker {
         reader,
         format,
@@ -393,22 +1397,36 @@ where
         error_bits: 0,
         gitmodules_found: HashSet::new(),
         gitattributes_found: HashSet::new(),
+        cancelled: false,
     };
     let roots = roots.into_iter().collect::<Vec<_>>();
     let object_ids = object_ids.into_iter().collect::<Vec<_>>();
-    for oid in roots.iter().cloned() {
-        checker.check_object_root(oid);
-    }
-    for oid in object_ids.iter().cloned() {
-        if !checker.checked.contains(&oid) {
-            checker.check_object_content_only(oid);
+    for oid in roots.iter().copied() {
+        checkpoint()?;
+        checker.check_object(oid, true);
+        if checker.cancelled {
+            return Err(GitError::Cancelled);
         }
     }
-    // git's deferred `fsck_blobs` pass: every non-symlink entry named
-    // `.gitmodules` or `.gitattributes` is type/content checked with the
-    // path-specific security rules.
+    for oid in object_ids.iter().copied() {
+        checkpoint()?;
+        if !checker.checked.contains(&oid) {
+            checker.check_object(oid, false);
+        }
+        if checker.cancelled {
+            return Err(GitError::Cancelled);
+        }
+    }
+    checkpoint()?;
     checker.check_gitmodules_blobs();
+    if checker.cancelled {
+        return Err(GitError::Cancelled);
+    }
+    checkpoint()?;
     checker.check_gitattributes_blobs();
+    if checker.cancelled {
+        return Err(GitError::Cancelled);
+    }
     let notices = if options.report_unreachable {
         unreachable_notices(reader, format, &roots, &object_ids)
     } else if options.report_dangling {
@@ -416,11 +1434,17 @@ where
     } else {
         Vec::new()
     };
-    FsckReport {
+    Ok(FsckReport {
         notices,
         issues: checker.issues,
         error_bits: checker.error_bits,
-    }
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ObjectLink {
+    object_type: ObjectType,
+    oid: ObjectId,
 }
 
 struct FsckChecker<'a, R> {
@@ -453,6 +1477,7 @@ struct FsckChecker<'a, R> {
     /// (`fsck_blobs`) so the blob is validated as a gitattributes file even
     /// though it parses fine as a plain blob.
     gitattributes_found: HashSet<ObjectId>,
+    cancelled: bool,
 }
 
 #[derive(Clone)]
@@ -488,6 +1513,9 @@ where
                 ObjectRead::Fresh(object)
             }
             Err(err) => {
+                if matches!(err, GitError::Cancelled) {
+                    self.cancelled = true;
+                }
                 let err = err.to_string();
                 self.object_reads
                     .insert(oid, CachedObjectRead::Missing(err.clone()));
@@ -533,7 +1561,7 @@ where
         self.check_loaded_object(link.oid, &object);
     }
 
-    fn check_object(&mut self, oid: ObjectId) {
+    fn check_object(&mut self, oid: ObjectId, reachable: bool) {
         // A tip that is itself a promisor object is accepted without walking,
         // matching git's check_connected short-circuit for tips in promisor packs.
         if self.exclude_promisor_objects && self.reader.is_promised_object(&oid) {
@@ -549,48 +1577,18 @@ where
                 return;
             }
         };
-        self.check_loaded_object(oid, &object);
-    }
-
-    fn check_object_content_only(&mut self, oid: ObjectId) {
-        if !self.checked.insert(oid) {
+        if reachable {
+            self.check_loaded_object(oid, &object);
             return;
         }
-        let object = match self.read_object_cached(oid) {
-            ObjectRead::Fresh(object) => object,
-            ObjectRead::Seen(_) => return,
-            ObjectRead::Missing(err) => {
-                self.issues
-                    .push(FsckIssue::error(format!("missing object {oid}: {err}")));
-                self.error_bits |= ERROR_REACHABLE;
-                return;
-            }
-        };
         if self.check_loaded_object_content(oid, &object, false) {
             return;
         }
-        // git's object-enumeration pass (`fsck_obj`) link-walks every commit and
-        // tree it examines — even one reachable only through the enumeration —
-        // and reports their missing tree/parent/entry targets (verified against
-        // git 2.54: a blob referenced solely by a dangling commit's tree is
-        // reported `missing blob`; a dangling commit with a missing tree/parent
-        // is reported `broken link`/`missing`). The lone exception is a *tag*:
-        // an unreachable tag reports only `dangling tag`, never a broken link to
-        // its referent (see `unreachable_tag_referent_is_not_checked_as_a_broken_link`).
-        // So walk commits/trees here but leave tags content-only.
         match object.object_type {
             ObjectType::Commit => self.check_commit(oid, &object.body),
             ObjectType::Tree => self.check_tree(oid, &object.body),
             ObjectType::Tag | ObjectType::Blob => {}
         }
-    }
-
-    /// Check a ref-reachable root. The driver validates the ref tip itself
-    /// (`invalid sha1 pointer` / `not a commit`, and the ERROR_REACHABLE/REFS
-    /// attribution) via git's `snapshot_ref` rules before handing us only
-    /// readable tip oids, so the root walk is just an ordinary object check.
-    fn check_object_root(&mut self, oid: ObjectId) {
-        self.check_object(oid);
     }
 
     fn check_loaded_object(&mut self, oid: ObjectId, object: &EncodedObject) {
@@ -1286,6 +2284,77 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("policy temp dir");
         dir
+    }
+
+    #[test]
+    fn repository_integrity_distinguishes_valid_and_corrupt_loose_objects() {
+        let dir = policy_temp_dir("loose-integrity");
+        let format = ObjectFormat::Sha1;
+        fs::create_dir_all(dir.join("refs/tags")).expect("refs");
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+        let store = LooseObjectStore::new(dir.join("objects"), format);
+        let oid = store
+            .write_object(EncodedObject::new(ObjectType::Blob, b"payload\n".to_vec()))
+            .expect("write loose object");
+        fs::write(dir.join("refs/tags/blob"), format!("{oid}\n")).expect("tag ref");
+        let report = check_repository(&dir, format).expect("check valid repository");
+        assert!(report.is_ok(), "{report:?}");
+
+        let hex = oid.to_string();
+        fs::write(
+            dir.join("objects").join(&hex[..2]).join(&hex[2..]),
+            b"corrupt",
+        )
+        .expect("corrupt loose object");
+        assert!(!check_repository(&dir, format).is_ok_and(|report| report.is_ok()));
+        fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    #[test]
+    fn repository_integrity_checks_reverse_index_mapping_not_its_self_checksum_against_idx() {
+        let dir = policy_temp_dir("pack-sidecars");
+        let format = ObjectFormat::Sha1;
+        let pack_dir = dir.join("objects/pack");
+        fs::create_dir_all(&pack_dir).expect("pack directory");
+        fs::create_dir_all(dir.join("refs/tags")).expect("refs");
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+        let objects = [
+            EncodedObject::new(ObjectType::Blob, b"first\n".to_vec()),
+            EncodedObject::new(ObjectType::Blob, b"second\n".to_vec()),
+        ];
+        let packed = sley_pack::PackFile::write_undeltified(&objects, format).expect("pack");
+        let index = PackIndex::parse(&packed.index, format).expect("index");
+        let base = pack_dir.join(format!("pack-{}", packed.checksum));
+        fs::write(base.with_extension("pack"), &packed.pack).expect("write pack");
+        fs::write(base.with_extension("idx"), &packed.index).expect("write index");
+        fs::write(
+            dir.join("refs/tags/blob"),
+            format!("{}\n", index.entries[0].oid),
+        )
+        .expect("tag ref");
+        let mut positions = (0..index.entries.len() as u32).collect::<Vec<_>>();
+        positions.sort_by_key(|position| index.entries[*position as usize].offset);
+        fs::write(
+            base.with_extension("rev"),
+            PackReverseIndex::write(format, &positions, &packed.checksum).expect("reverse index"),
+        )
+        .expect("write reverse index");
+        fs::write(
+            base.with_extension("mtimes"),
+            PackMtimes::write(format, &[1, 2], &packed.checksum).expect("mtimes"),
+        )
+        .expect("write mtimes");
+        let report = check_repository(&dir, format).expect("check valid sidecars");
+        assert!(report.is_ok(), "{report:?}");
+
+        positions.swap(0, 1);
+        fs::write(
+            base.with_extension("rev"),
+            PackReverseIndex::write(format, &positions, &packed.checksum).expect("permuted index"),
+        )
+        .expect("write incorrect mapping with a valid checksum");
+        assert!(!check_repository(&dir, format).is_ok_and(|report| report.is_ok()));
+        fs::remove_dir_all(dir).expect("remove fixture");
     }
 
     #[test]

@@ -441,7 +441,6 @@ struct ReflogExpireOptions {
 
 #[derive(Debug)]
 struct ReflogExpireRunContext {
-    config: GitConfig,
     reachable_by_tip: HashMap<ObjectId, HashSet<ObjectId>>,
 }
 
@@ -864,14 +863,14 @@ fn parse_reflog_expire_options(args: &[String]) -> Result<(ReflogExpireOptions, 
 
 fn expire_reflogs_at(
     git_dir: &Path,
-    mut options: ReflogExpireOptions,
+    options: ReflogExpireOptions,
     refs: Vec<String>,
     replace_objects: bool,
 ) -> Result<()> {
     let format = repository_object_format(git_dir)?;
     let store = FileRefStore::new(git_dir, format);
     let config = load_reflog_expire_config(git_dir)?;
-    apply_reflog_expire_config_from(&config, &mut options)?;
+    let policy = sley_gc::embedder::ReflogExpirePolicy::new(&config)?;
     let mut targets: BTreeSet<(PathBuf, String)> = BTreeSet::new();
     // References discovered via `--all` silently skip an empty/missing reflog
     // (git's `reflog expire --all` only walks reflogs that exist); explicit
@@ -902,7 +901,6 @@ fn expire_reflogs_at(
     }
     let db = FileObjectDatabase::from_git_dir(git_dir, format);
     let mut context = ReflogExpireRunContext {
-        config,
         reachable_by_tip: HashMap::new(),
     };
     let mut exit_code = 0;
@@ -919,7 +917,13 @@ fn expire_reflogs_at(
             continue;
         }
         let mut target_options = options;
-        apply_reflog_expire_pattern_config_from(&context.config, &reference, &mut target_options)?;
+        (target_options.expire, target_options.expire_unreachable) = policy.expiration_for(
+            &reference,
+            options.explicit_expire.then_some(options.expire),
+            options
+                .explicit_expire_unreachable
+                .then_some(options.expire_unreachable),
+        );
         if let Err(error) = expire_reflog_entries(
             &target_store,
             &db,
@@ -1077,77 +1081,6 @@ fn load_reflog_expire_config(git_dir: &Path) -> Result<GitConfig> {
         repo_current_branch_name(git_dir),
     );
     sley_config::load_effective_config(&common_git_dir, &context)
-}
-
-fn apply_reflog_expire_config_from(
-    config: &GitConfig,
-    options: &mut ReflogExpireOptions,
-) -> Result<()> {
-    if !options.explicit_expire
-        && let Some(value) = config.get("gc", None, "reflogExpire")
-    {
-        options.expire = parse_reflog_expire_time(value, "gc.reflogExpire")?;
-    }
-    if !options.explicit_expire_unreachable
-        && let Some(value) = config.get("gc", None, "reflogExpireUnreachable")
-    {
-        options.expire_unreachable = parse_reflog_expire_time(value, "gc.reflogExpireUnreachable")?;
-    }
-    Ok(())
-}
-
-fn apply_reflog_expire_pattern_config_from(
-    config: &GitConfig,
-    reference: &str,
-    options: &mut ReflogExpireOptions,
-) -> Result<()> {
-    if options.explicit_expire && options.explicit_expire_unreachable {
-        return Ok(());
-    }
-    if reference == "refs/stash" {
-        if !options.explicit_expire {
-            options.expire = i64::MIN;
-        }
-        if !options.explicit_expire_unreachable {
-            options.expire_unreachable = i64::MIN;
-        }
-    }
-    for section in config.sections.iter().rev() {
-        if !section.name.eq_ignore_ascii_case("gc") {
-            continue;
-        }
-        let Some(pattern) = section.subsection.as_deref() else {
-            continue;
-        };
-        if !reflog_expire_pattern_matches(pattern, reference) {
-            continue;
-        }
-        for entry in section.entries.iter().rev() {
-            if !options.explicit_expire && entry.key.eq_ignore_ascii_case("reflogExpire") {
-                if let Some(value) = entry.value.as_deref() {
-                    options.expire = parse_reflog_expire_time(value, "gc.*.reflogExpire")?;
-                }
-            } else if !options.explicit_expire_unreachable
-                && entry.key.eq_ignore_ascii_case("reflogExpireUnreachable")
-                && let Some(value) = entry.value.as_deref()
-            {
-                options.expire_unreachable =
-                    parse_reflog_expire_time(value, "gc.*.reflogExpireUnreachable")?;
-            }
-        }
-        break;
-    }
-    Ok(())
-}
-
-fn reflog_expire_pattern_matches(pattern: &str, reference: &str) -> bool {
-    if pattern == reference {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return reference.starts_with(prefix);
-    }
-    false
 }
 
 fn reflog_reachable_oids(

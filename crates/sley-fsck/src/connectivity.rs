@@ -558,20 +558,36 @@ pub fn check_refs<R>(reader: &R, format: ObjectFormat, refs: &[FsckRef]) -> Fsck
 where
     R: ObjectReader,
 {
+    check_refs_with_cancel(reader, format, refs, || Ok(())).unwrap_or_default()
+}
+
+/// Reference checker variant that polls a caller-provided cancellation hook
+/// between refs.
+pub fn check_refs_with_cancel<R, F>(
+    reader: &R,
+    format: ObjectFormat,
+    refs: &[FsckRef],
+    mut checkpoint: F,
+) -> sley_core::Result<FsckFindings>
+where
+    R: ObjectReader,
+    F: FnMut() -> sley_core::Result<()>,
+{
     let by_name: HashMap<&str, &FsckRefTarget> =
         refs.iter().map(|r| (r.name.as_str(), &r.target)).collect();
     let mut findings = FsckFindings::new();
     for reference in refs {
+        checkpoint()?;
         match resolve_ref_target(&reference.name, &reference.target, &by_name) {
-            RefResolution::Direct(oid) => {
-                if reader.read_object(&oid).is_err() {
-                    findings.push(FsckFinding::BadRefTarget {
-                        refname: reference.name.clone(),
-                        oid,
-                        hash: format.name(),
-                    });
-                }
-            }
+            RefResolution::Direct(oid) => match reader.read_object(&oid) {
+                Ok(_) => {}
+                Err(_) if reader.is_promised_object(&oid) => {}
+                Err(_) => findings.push(FsckFinding::BadRefTarget {
+                    refname: reference.name.clone(),
+                    oid,
+                    hash: format.name(),
+                }),
+            },
             RefResolution::Broken { refname, target } => {
                 findings.push(FsckFinding::BrokenSymref {
                     refname,
@@ -581,7 +597,7 @@ where
             }
         }
     }
-    findings
+    Ok(findings)
 }
 
 enum RefResolution {

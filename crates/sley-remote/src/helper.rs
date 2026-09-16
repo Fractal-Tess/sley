@@ -795,6 +795,7 @@ pub fn fetch_via_discovered_remote_helper(
             credentials: services.credentials,
             progress: services.progress,
             ref_hook: services.ref_hook,
+            ssh_transport: None,
             cancel: services.cancel,
         },
     )

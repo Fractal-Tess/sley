@@ -24,6 +24,7 @@ pub struct UploadPackRequest {
     pub capabilities: Vec<Capability>,
     pub shallow: Vec<ObjectId>,
     pub deepen: Option<u32>,
+    pub deepen_relative: bool,
     pub deepen_since: Option<u64>,
     pub deepen_not: Vec<String>,
     pub filter: Option<String>,
@@ -39,6 +40,7 @@ pub struct UploadPackFeatures {
     pub side_band_64k: bool,
     pub ofs_delta: bool,
     pub shallow: bool,
+    pub deepen_relative: bool,
     pub deepen_since: bool,
     pub deepen_not: bool,
     pub include_tag: bool,
@@ -135,6 +137,10 @@ pub fn parse_upload_pack_request(
                     request.wants.push(ObjectId::from_hex(format, oid)?);
                     if let Some(capabilities) = capabilities {
                         request.capabilities = parse_capabilities(capabilities)?;
+                        request.deepen_relative = request
+                            .capabilities
+                            .iter()
+                            .any(|capability| capability.name == "deepen-relative");
                     }
                     continue;
                 }
@@ -160,6 +166,10 @@ pub fn parse_upload_pack_request(
                     }
                     request.deepen =
                         Some(parse_u32_argument("upload-pack deepen", text, "deepen ")?);
+                } else if text == "deepen-relative" {
+                    return Err(GitError::InvalidFormat(
+                        "upload-pack request must encode deepen-relative as a capability".into(),
+                    ));
                 } else if text.starts_with("deepen-since ") {
                     if request.deepen_since.is_some() {
                         return Err(GitError::InvalidFormat(
@@ -218,6 +228,7 @@ pub fn parse_upload_pack_request(
             "upload-pack request missing want".into(),
         ));
     }
+    validate_upload_pack_deepen_request(&request)?;
     Ok(Some(request))
 }
 
@@ -232,14 +243,26 @@ pub fn encode_upload_pack_request(
             "upload-pack request missing want".into(),
         ));
     }
+    validate_upload_pack_deepen_request(request)?;
 
+    let mut capabilities = request.capabilities.clone();
+    if request.deepen_relative
+        && !capabilities
+            .iter()
+            .any(|capability| capability.name == "deepen-relative")
+    {
+        capabilities.push(Capability {
+            name: "deepen-relative".into(),
+            value: None,
+        });
+    }
     let mut frames = Vec::new();
     for (idx, oid) in request.wants.iter().enumerate() {
         let mut line = format!("want {oid}");
-        if idx == 0 && !request.capabilities.is_empty() {
+        if idx == 0 && !capabilities.is_empty() {
             line.push(' ');
             line.push_str(
-                &String::from_utf8(encode_capabilities(&request.capabilities)?)
+                &String::from_utf8(encode_capabilities(&capabilities)?)
                     .map_err(|err| GitError::InvalidFormat(err.to_string()))?,
             );
         }
@@ -302,13 +325,25 @@ pub fn write_upload_pack_request(
             "upload-pack request missing want".into(),
         ));
     }
+    validate_upload_pack_deepen_request(request)?;
 
+    let mut capabilities = request.capabilities.clone();
+    if request.deepen_relative
+        && !capabilities
+            .iter()
+            .any(|capability| capability.name == "deepen-relative")
+    {
+        capabilities.push(Capability {
+            name: "deepen-relative".into(),
+            value: None,
+        });
+    }
     for (idx, oid) in request.wants.iter().enumerate() {
         let mut line = format!("want {oid}");
-        if idx == 0 && !request.capabilities.is_empty() {
+        if idx == 0 && !capabilities.is_empty() {
             line.push(' ');
             line.push_str(
-                &String::from_utf8(encode_capabilities(&request.capabilities)?)
+                &String::from_utf8(encode_capabilities(&capabilities)?)
                     .map_err(|err| GitError::InvalidFormat(err.to_string()))?,
             );
         }
@@ -357,6 +392,7 @@ pub fn parse_upload_pack_features(capabilities: &[Capability]) -> Result<UploadP
             "side-band-64k" => set_upload_pack_flag(&mut features.side_band_64k, capability)?,
             "ofs-delta" => set_upload_pack_flag(&mut features.ofs_delta, capability)?,
             "shallow" => set_upload_pack_flag(&mut features.shallow, capability)?,
+            "deepen-relative" => set_upload_pack_flag(&mut features.deepen_relative, capability)?,
             "deepen-since" => set_upload_pack_flag(&mut features.deepen_since, capability)?,
             "deepen-not" => set_upload_pack_flag(&mut features.deepen_not, capability)?,
             "include-tag" => set_upload_pack_flag(&mut features.include_tag, capability)?,
@@ -424,33 +460,34 @@ pub fn parse_upload_pack_features(capabilities: &[Capability]) -> Result<UploadP
 
 pub fn encode_upload_pack_features(features: &UploadPackFeatures) -> Result<Vec<Capability>> {
     let mut capabilities = Vec::new();
-    push_upload_pack_flag(&mut capabilities, "multi_ack", features.multi_ack);
-    push_upload_pack_flag(
-        &mut capabilities,
-        "multi_ack_detailed",
-        features.multi_ack_detailed,
-    );
-    push_upload_pack_flag(&mut capabilities, "no-done", features.no_done);
-    push_upload_pack_flag(&mut capabilities, "thin-pack", features.thin_pack);
-    push_upload_pack_flag(&mut capabilities, "side-band", features.side_band);
-    push_upload_pack_flag(&mut capabilities, "side-band-64k", features.side_band_64k);
-    push_upload_pack_flag(&mut capabilities, "ofs-delta", features.ofs_delta);
-    push_upload_pack_flag(&mut capabilities, "shallow", features.shallow);
-    push_upload_pack_flag(&mut capabilities, "deepen-since", features.deepen_since);
-    push_upload_pack_flag(&mut capabilities, "deepen-not", features.deepen_not);
-    push_upload_pack_flag(&mut capabilities, "include-tag", features.include_tag);
-    push_upload_pack_flag(&mut capabilities, "no-progress", features.no_progress);
-    push_upload_pack_flag(
-        &mut capabilities,
-        "allow-tip-sha1-in-want",
-        features.allow_tip_sha1_in_want,
-    );
-    push_upload_pack_flag(
-        &mut capabilities,
-        "allow-reachable-sha1-in-want",
-        features.allow_reachable_sha1_in_want,
-    );
-    push_upload_pack_flag(&mut capabilities, "filter", features.filter);
+    for (name, enabled) in [
+        ("multi_ack", features.multi_ack),
+        ("multi_ack_detailed", features.multi_ack_detailed),
+        ("no-done", features.no_done),
+        ("thin-pack", features.thin_pack),
+        ("side-band", features.side_band),
+        ("side-band-64k", features.side_band_64k),
+        ("ofs-delta", features.ofs_delta),
+        ("shallow", features.shallow),
+        ("deepen-relative", features.deepen_relative),
+        ("deepen-since", features.deepen_since),
+        ("deepen-not", features.deepen_not),
+        ("include-tag", features.include_tag),
+        ("no-progress", features.no_progress),
+        ("allow-tip-sha1-in-want", features.allow_tip_sha1_in_want),
+        (
+            "allow-reachable-sha1-in-want",
+            features.allow_reachable_sha1_in_want,
+        ),
+        ("filter", features.filter),
+    ] {
+        if enabled {
+            capabilities.push(Capability {
+                name: name.into(),
+                value: None,
+            });
+        }
+    }
     if let Some(agent) = &features.agent {
         validate_capability_field("upload-pack agent", agent)?;
         capabilities.push(Capability {
@@ -607,7 +644,17 @@ pub fn validate_upload_pack_request_features(
             "upload-pack request must not request both side-band and side-band-64k".into(),
         ));
     }
-
+    if request.deepen_relative && !features.deepen_relative {
+        return Err(GitError::InvalidFormat(
+            "upload-pack request uses deepen-relative without advertised capability".into(),
+        ));
+    }
+    if request.deepen_relative && request.deepen.is_none() {
+        return Err(GitError::InvalidFormat(
+            "upload-pack deepen-relative requires deepen".into(),
+        ));
+    }
+    validate_upload_pack_deepen_request(request)?;
     if !features.shallow && (!request.shallow.is_empty() || request.deepen.is_some()) {
         return Err(GitError::InvalidFormat(
             "upload-pack request uses shallow/deepen without advertised shallow capability".into(),
@@ -618,6 +665,7 @@ pub fn validate_upload_pack_request_features(
             "upload-pack request uses deepen-since without advertised capability".into(),
         ));
     }
+
     if !features.deepen_not && !request.deepen_not.is_empty() {
         return Err(GitError::InvalidFormat(
             "upload-pack request uses deepen-not without advertised capability".into(),
@@ -626,6 +674,22 @@ pub fn validate_upload_pack_request_features(
     if !features.filter && request.filter.is_some() {
         return Err(GitError::InvalidFormat(
             "upload-pack request uses filter without advertised capability".into(),
+        ));
+    }
+    Ok(())
+}
+/// Validate the mutually-exclusive v0/v1 deepening controls.
+pub fn validate_upload_pack_deepen_request(request: &UploadPackRequest) -> Result<()> {
+    if request.deepen.is_some()
+        && (request.deepen_since.is_some() || !request.deepen_not.is_empty())
+    {
+        return Err(GitError::InvalidFormat(
+            "deepen and deepen-since/deepen-not cannot be used together".into(),
+        ));
+    }
+    if request.deepen_relative && request.deepen.is_none() {
+        return Err(GitError::InvalidFormat(
+            "upload-pack deepen-relative requires deepen".into(),
         ));
     }
     Ok(())
@@ -649,6 +713,39 @@ where
         acknowledgments: plan.acknowledgments,
         packfile,
     })
+}
+
+fn final_upload_pack_acknowledgments(
+    request: &UploadPackRequest,
+    known_haves: &[ObjectId],
+) -> Vec<UploadPackAcknowledgment> {
+    let Some(last) = known_haves.last().copied() else {
+        return vec![UploadPackAcknowledgment::Nak];
+    };
+    let multi_ack_detailed = request
+        .capabilities
+        .iter()
+        .any(|capability| capability.name == "multi_ack_detailed");
+    if multi_ack_detailed {
+        let mut acknowledgments = known_haves
+            .iter()
+            .copied()
+            .map(|oid| UploadPackAcknowledgment::Ack {
+                oid,
+                status: Some(UploadPackAckStatus::Common),
+            })
+            .collect::<Vec<_>>();
+        acknowledgments.push(UploadPackAcknowledgment::Ack {
+            oid: last,
+            status: None,
+        });
+        acknowledgments
+    } else {
+        vec![UploadPackAcknowledgment::Ack {
+            oid: last,
+            status: None,
+        }]
+    }
 }
 
 pub fn prepare_upload_pack_response<C>(
@@ -677,7 +774,7 @@ where
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(UploadPackResponsePlan {
-        acknowledgments: vec![UploadPackAcknowledgment::Nak],
+        acknowledgments: final_upload_pack_acknowledgments(&request, &known_haves),
         wants: request.wants,
         known_haves,
     })
@@ -1357,16 +1454,6 @@ fn set_upload_pack_flag(value: &mut bool, capability: &Capability) -> Result<()>
     *value = true;
     Ok(())
 }
-
-fn push_upload_pack_flag(capabilities: &mut Vec<Capability>, name: &str, enabled: bool) {
-    if enabled {
-        capabilities.push(Capability {
-            name: name.into(),
-            value: None,
-        });
-    }
-}
-
 fn is_known_upload_pack_capability(name: &str) -> bool {
     matches!(
         name,
@@ -1378,6 +1465,7 @@ fn is_known_upload_pack_capability(name: &str) -> bool {
             | "side-band-64k"
             | "ofs-delta"
             | "shallow"
+            | "deepen-relative"
             | "deepen-since"
             | "deepen-not"
             | "include-tag"
@@ -1402,8 +1490,8 @@ fn is_upload_pack_flag_capability(name: &str) -> bool {
             | "side-band-64k"
             | "ofs-delta"
             | "shallow"
+            | "deepen-relative"
             | "deepen-since"
-            | "deepen-not"
             | "include-tag"
             | "no-progress"
             | "allow-tip-sha1-in-want"

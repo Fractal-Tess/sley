@@ -1,10 +1,76 @@
 use std::fmt;
 
 use sley_config::GitConfig;
-use sley_core::GitError;
+use sley_core::{GitError, ObjectFormat, Result, UPSTREAM_GIT_COMPAT_VERSION};
+use sley_protocol::{
+    ProtocolV2CommandOptions, ProtocolV2CommandRequest, ProtocolV2LsRefsRequest, RefAdvertisement,
+    TransportHandshake, UploadPackFeatures, encode_protocol_v2_command_options,
+    parse_protocol_v2_fetch_features, parse_upload_pack_features, protocol_v2_object_format,
+    validate_protocol_v2_ls_refs_command_request,
+};
 use sley_transport::{RemoteTransport, RemoteUrl};
 
 pub use sley_transport::TransportPolicy;
+
+pub(crate) fn protocol_v2_ls_refs_command_request(
+    format: ObjectFormat,
+    handshake: &TransportHandshake,
+) -> Result<ProtocolV2CommandRequest> {
+    let ls_refs = ProtocolV2LsRefsRequest {
+        peel: true,
+        symrefs: true,
+        unborn: sley_protocol::parse_protocol_v2_ls_refs_features(&handshake.capabilities)?
+            .is_some_and(|features| features.unborn),
+        ref_prefixes: vec!["HEAD".into(), "refs/".into()],
+    };
+    let mut command = ls_refs.to_command_request()?;
+    let mut options = ProtocolV2CommandOptions::default();
+    if handshake
+        .capabilities
+        .iter()
+        .any(|capability| capability.name == "agent")
+    {
+        options.agent = Some(format!("git/{UPSTREAM_GIT_COMPAT_VERSION}"));
+    }
+    if handshake
+        .capabilities
+        .iter()
+        .any(|capability| capability.name == "object-format")
+    {
+        let advertised_format = protocol_v2_object_format(&handshake.capabilities)?;
+        if advertised_format != format {
+            return Err(GitError::InvalidObjectId(format!(
+                "remote repository uses {}, local repository uses {}",
+                advertised_format.name(),
+                format.name()
+            )));
+        }
+        options.object_format = Some(format);
+    }
+    command.capabilities = encode_protocol_v2_command_options(&options)?;
+    validate_protocol_v2_ls_refs_command_request(handshake, &command)?;
+    Ok(command)
+}
+
+pub(crate) fn upload_pack_features_from_v2(
+    handshake: &TransportHandshake,
+    refs: &[RefAdvertisement],
+) -> Result<UploadPackFeatures> {
+    let v2 = parse_protocol_v2_fetch_features(&handshake.capabilities)?.unwrap_or_default();
+    let mut features = UploadPackFeatures {
+        object_format: Some(protocol_v2_object_format(&handshake.capabilities)?),
+        shallow: v2.shallow,
+        deepen_since: v2.shallow,
+        deepen_not: v2.shallow,
+        filter: v2.filter,
+        ..UploadPackFeatures::default()
+    };
+    if let Some(first) = refs.first() {
+        let bridged = parse_upload_pack_features(&first.capabilities)?;
+        features.symrefs = bridged.symrefs;
+    }
+    Ok(features)
+}
 
 /// Namespace and transport policy for one remote operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

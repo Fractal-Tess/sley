@@ -26,7 +26,7 @@ use sley_config::GitConfig;
 pub use sley_config::remotes::{SetUrlError, SetUrlKind, SetUrlOp, set_url};
 use sley_core::{GitError, ObjectFormat, Result};
 use sley_protocol::{
-    RefAdvertisementSet, parse_ref_advertisement_set, parse_upload_pack_features,
+    PktLineFrame, RefAdvertisementSet, parse_ref_advertisement_set, parse_upload_pack_features,
     read_pkt_line_frames_until_flush,
 };
 use sley_transport::GitCredential;
@@ -98,16 +98,18 @@ pub use http::{
 };
 // Re-export the smart-HTTP client seam so out-of-crate hosts (e.g. weft) can
 // implement [`HttpClient`] to enforce network policy on the dial without a
-// direct `sley-transport` dependency. See `fetch_with_http_client` /
+// direct `sley-transport` dependency. See `fetch_with_clients` /
 // `clone_with_http_client`.
 #[cfg(feature = "http")]
 pub use sley_transport::{HttpClient, HttpResponse, UreqHttpClient};
 
 mod ssh;
 pub use ssh::{
-    SshFetchPackRequest, SshTransportOptions, SshUploadPackDiscovery,
-    discover_ssh_upload_pack_advertisements_with_command, install_fetch_pack_via_ssh_upload_pack,
-    ssh_program, ssh_transport_options_from_config, ssh_upload_pack_advertisements,
+    SshFetchPackRequest, SshStream, SshTransport, SshTransportOptions, SshUploadPackDiscovery,
+    discover_ssh_upload_pack_advertisements_with_command,
+    discover_ssh_upload_pack_advertisements_with_transport, install_fetch_pack_via_ssh_upload_pack,
+    install_fetch_pack_via_ssh_upload_pack_with_transport, ssh_program,
+    ssh_transport_options_from_config, ssh_upload_pack_advertisements,
     ssh_upload_pack_advertisements_with_command, ssh_upload_pack_advertisements_with_options,
 };
 
@@ -156,13 +158,19 @@ pub(crate) fn read_discovered_upload_pack_advertisements(
     reader: &mut impl Read,
 ) -> Result<(RefAdvertisementSet, ObjectFormat)> {
     let frames = read_pkt_line_frames_until_flush(reader)?;
-    let sha1 = parse_ref_advertisement_set(ObjectFormat::Sha1, &frames);
-    let sha256 = parse_ref_advertisement_set(ObjectFormat::Sha256, &frames);
-    for (format, parsed) in [
-        (ObjectFormat::Sha1, sha1.as_ref()),
-        (ObjectFormat::Sha256, sha256.as_ref()),
-    ] {
-        let Ok(set) = parsed else {
+    parse_discovered_upload_pack_advertisements(&frames)
+}
+
+pub(crate) fn parse_discovered_upload_pack_advertisements(
+    frames: &[PktLineFrame],
+) -> Result<(RefAdvertisementSet, ObjectFormat)> {
+    let (sha1, sha1_error) = match parse_ref_advertisement_set(ObjectFormat::Sha1, frames) {
+        Ok(set) => (Some(set), None),
+        Err(error) => (None, Some(error)),
+    };
+    let sha256 = parse_ref_advertisement_set(ObjectFormat::Sha256, frames).ok();
+    for (format, parsed) in [(ObjectFormat::Sha1, sha1), (ObjectFormat::Sha256, sha256)] {
+        let Some(set) = parsed else {
             continue;
         };
         let advertised = set
@@ -173,15 +181,14 @@ pub(crate) fn read_discovered_upload_pack_advertisements(
             .and_then(|features| features.object_format)
             .unwrap_or(ObjectFormat::Sha1);
         if advertised == format {
-            return Ok((set.clone(), format));
+            return Ok((set, format));
         }
     }
-    match sha1 {
-        Err(err) => Err(err),
-        Ok(_) => Err(GitError::InvalidObjectId(
+    Err(sha1_error.unwrap_or_else(|| {
+        GitError::InvalidObjectId(
             "advertised object format does not match advertised object ids".into(),
-        )),
-    }
+        )
+    }))
 }
 
 mod local;
@@ -189,12 +196,14 @@ pub use local::{
     INFINITE_DEPTH, LocalDeepenPlan, attach_receive_pack_capabilities,
     attach_upload_pack_capabilities, compute_local_deepen, compute_local_deepen_by_rev_list,
     hydrate_objects_from_local_promisor_remotes, hydrate_reachable_from_local_promisor_remotes,
-    install_fetch_pack_via_local_upload_pack, local_fetch_advertisements, local_have_oids,
-    mark_complete_local_refs, receive_pack_features, receive_pack_into_local_repository,
-    receive_pack_request_uses_push_options, receive_pack_stream_into_local_repository,
-    serve_upload_pack_v2, serve_upload_pack_v2_stateless_with_config,
-    serve_upload_pack_v2_with_config, upload_pack_features, upload_pack_from_local_repository,
-    upload_pack_request_uses_sideband, upload_pack_sideband_response,
+    install_fetch_pack_via_local_upload_pack, local_fetch_advertisement_set,
+    local_fetch_advertisements, local_have_oids, local_receive_pack_advertisements,
+    mark_complete_local_refs, receive_pack_features, receive_pack_features_with_config,
+    receive_pack_into_local_repository, receive_pack_request_uses_push_options,
+    receive_pack_stream_into_local_repository, serve_upload_pack_v0, serve_upload_pack_v2,
+    serve_upload_pack_v2_stateless_with_config, serve_upload_pack_v2_with_config,
+    upload_pack_features, upload_pack_from_local_repository, upload_pack_request_uses_sideband,
+    upload_pack_sideband_response, validate_upload_pack_wants,
     write_upload_pack_from_local_repository,
 };
 
@@ -203,7 +212,7 @@ pub use filter::{pack_filter_from_spec, pack_filter_from_spec_for_clone};
 
 mod fetch;
 #[cfg(feature = "http")]
-pub use fetch::fetch_with_http_client;
+pub use fetch::fetch_with_clients;
 pub use fetch::{
     FetchOptions, FetchOutcome, FetchRepositoryPlan, FetchRequest, FetchServices, FetchSource,
     PruneRefsInput, PrunedRef, RemoteHelperFetchRequest, append_reachable_auto_follow_tags,
@@ -532,6 +541,7 @@ mod tests {
 
     fn fetch_options(depth: Option<u32>) -> FetchOptions {
         FetchOptions {
+            include_remote_head: false,
             policy: Default::default(),
             quiet: true,
             progress: None,
@@ -657,6 +667,7 @@ mod tests {
                 credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -887,6 +898,7 @@ mod tests {
                 configure_branch: &mut configure_branch,
                 credentials: &mut clone_credentials,
                 progress: &mut progress,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )

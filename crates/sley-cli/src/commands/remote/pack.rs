@@ -323,56 +323,29 @@ pub(crate) fn cmd_upload_pack(
         };
     }
     let features = sley_remote::upload_pack_features(&cli_session.remote_policy, &git_dir, format)?;
-    let mut advertisements =
-        sley_remote::local_fetch_advertisements(&cli_session.remote_policy, &git_dir, format)?;
-    sley_remote::attach_upload_pack_capabilities(&mut advertisements, format, &features)?;
+    let mut advertisement_set =
+        sley_remote::local_fetch_advertisement_set(&cli_session.remote_policy, &git_dir, format)?;
+    sley_remote::attach_upload_pack_capabilities(&mut advertisement_set.refs, format, &features)?;
+    advertisement_set.protocol = requested_protocol;
 
     {
         let stdout = io::stdout();
         let mut stdout = stdout.lock();
-        write_ref_advertisement_set(
-            &mut stdout,
-            &RefAdvertisementSet {
-                protocol: requested_protocol,
-                refs: advertisements,
-                shallow: Vec::new(),
-            },
-        )?;
+        write_ref_advertisement_set(&mut stdout, &advertisement_set)?;
         stdout.flush()?;
     }
 
     let stdin = io::stdin();
     let mut stdin = stdin.lock();
-    let request = match read_upload_pack_request(format, &mut stdin) {
-        Ok(Some(request)) => request,
-        Ok(None) => return Ok(()),
-        Err(GitError::InvalidFormat(message))
-            if message == "pkt-line stream ended before control packet" =>
-        {
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    };
-    let mut haves = HashSet::new();
-    loop {
-        let negotiation = read_upload_pack_negotiation_request(format, &mut stdin)?;
-        haves.extend(negotiation.haves);
-        if negotiation.done {
-            break;
-        }
-    }
-
-    let sideband = sley_remote::upload_pack_request_uses_sideband(&request);
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
-    sley_remote::write_upload_pack_from_local_repository(
+    sley_remote::serve_upload_pack_v0(
+        &cli_session.remote_policy,
         &git_dir,
         format,
-        &features,
-        request,
-        haves,
-        sideband,
+        &mut stdin,
         &mut stdout,
+        false,
     )?;
     stdout.flush()?;
     Ok(())

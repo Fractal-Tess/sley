@@ -1078,11 +1078,12 @@ pub fn exchange_protocol_v2_ls_refs(
 /// `symref-target:<target>` attributes are collected as `symref=<name>:<target>`
 /// capabilities on the first advertised ref, mirroring how the upload-pack v0/v1
 /// advertisement carries symrefs. [`ProtocolV2LsRefsRecord::Unborn`] records have
-/// no object id, so they cannot be represented as a [`RefAdvertisement`]; an
-/// unborn record carrying a `symref-target` is preserved as a `symref` capability
-/// while otherwise being skipped. The returned set always reports
+/// no object id. Their symref metadata is attached to the first concrete ref or
+/// to a null `capabilities^{}` record for an otherwise empty repository, matching
+/// the v0/v1 empty-advertisement convention. The returned set always reports
 /// [`ProtocolVersion::V2`].
 pub fn protocol_v2_ls_refs_records_to_ref_advertisement_set(
+    format: ObjectFormat,
     records: &[ProtocolV2LsRefsRecord],
 ) -> Result<RefAdvertisementSet> {
     let mut refs: Vec<RefAdvertisement> = Vec::new();
@@ -1123,9 +1124,11 @@ pub fn protocol_v2_ls_refs_records_to_ref_advertisement_set(
         if let Some(first) = refs.first_mut() {
             first.capabilities = symrefs;
         } else {
-            return Err(GitError::InvalidFormat(
-                "ls-refs response advertised symrefs without any concrete refs".into(),
-            ));
+            refs.push(RefAdvertisement {
+                oid: ObjectId::null(format),
+                name: "capabilities^{}".to_owned(),
+                capabilities: symrefs,
+            });
         }
     }
     Ok(RefAdvertisementSet {
@@ -1144,7 +1147,7 @@ pub fn parse_protocol_v2_ls_refs_response_as_ref_advertisement_set(
     frames: &[PktLineFrame],
 ) -> Result<RefAdvertisementSet> {
     let records = parse_protocol_v2_ls_refs_response(format, frames)?;
-    protocol_v2_ls_refs_records_to_ref_advertisement_set(&records)
+    protocol_v2_ls_refs_records_to_ref_advertisement_set(format, &records)
 }
 
 /// Read a protocol v2 `ls-refs` response from `reader` and bridge it into the
@@ -1154,7 +1157,7 @@ pub fn read_protocol_v2_ls_refs_response_as_ref_advertisement_set(
     reader: &mut impl Read,
 ) -> Result<RefAdvertisementSet> {
     let records = read_protocol_v2_ls_refs_response(format, reader)?;
-    protocol_v2_ls_refs_records_to_ref_advertisement_set(&records)
+    protocol_v2_ls_refs_records_to_ref_advertisement_set(format, &records)
 }
 
 fn protocol_v2_symref_capability(name: &str, target: &str) -> Result<Capability> {

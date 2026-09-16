@@ -28,9 +28,12 @@ pub trait PackReadSource {
     /// Total source length, including the pack trailer.
     fn len(&self) -> io::Result<u64>;
 
-    /// Read bytes beginning at `offset`, with the same short-read semantics as
-    /// [`std::io::Read::read`]. Returning `0` means end of source.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// Poll an owning operation's deadline/cancellation state between units of work.
+    fn poll(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Borrow all source bytes when the backing is already contiguous (for
     /// example an mmap or owned buffer). The decoder uses this to inflate
@@ -43,6 +46,354 @@ pub trait PackReadSource {
     fn is_empty(&self) -> io::Result<bool> {
         self.len().map(|len| len == 0)
     }
+}
+
+/// One physically bounded pack entry discovered by [`verify_pack_source`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackSourceEntry {
+    pub offset: u64,
+    pub next_offset: u64,
+    pub oid: ObjectId,
+    pub crc32: u32,
+}
+
+/// Integrity metadata produced after a pack has been scanned and decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackSourceVerification {
+    pub version: u32,
+    pub checksum: ObjectId,
+    pub entries: Vec<PackSourceEntry>,
+}
+
+/// Verify a file-backed (or otherwise positional) pack without retaining the
+/// pack or all decoded objects in memory.
+///
+/// The scan hashes the pack trailer region, walks exactly the declared number
+/// of canonical entries, checks each indexed offset and CRC, then resolves
+/// every indexed entry through [`BoundedPackDecoder`]. Decoded OIDs are
+/// compared with the index, while the decoder's bounded cache is reused
+/// between entries. `cancel` is polled during source reads, zlib inflation,
+/// delta application, and object-ID hashing.
+pub fn verify_pack_source<S: PackReadSource>(
+    source: S,
+    format: ObjectFormat,
+    index: &PackIndex,
+    limits: PackReadLimits,
+    cancel: CancelFlag<'_>,
+) -> Result<PackSourceVerification> {
+    let source_len = source.len()?;
+    let index_entries = &index.entries;
+    let trailer_len = format.raw_len() as u64;
+    let trailer_offset = source_len
+        .checked_sub(trailer_len)
+        .ok_or_else(|| GitError::InvalidFormat("pack smaller than its trailer".into()))?;
+    if trailer_offset < 12 {
+        return Err(GitError::InvalidFormat("pack header is truncated".into()));
+    }
+    let mut header = [0u8; 12];
+    read_source_exact(&source, 0, &mut header, cancel)?;
+    if &header[..4] != b"PACK" {
+        return Err(GitError::InvalidFormat("invalid pack signature".into()));
+    }
+    let version = u32_be(&header[4..8]);
+    if !matches!(version, 2 | 3) {
+        return Err(GitError::Unsupported(format!("pack version {version}")));
+    }
+    let count =
+        checked_pack_object_count(u32_be(&header[8..12]), trailer_offset.saturating_sub(12))?;
+
+    let mut digest = StreamingDigest::new(format);
+    let mut hash_offset = 0u64;
+    let mut hash_buf = vec![0u8; 256 * 1024];
+    while hash_offset < trailer_offset {
+        cancel.check()?;
+        let wanted = usize::try_from((trailer_offset - hash_offset).min(hash_buf.len() as u64))
+            .unwrap_or(hash_buf.len());
+        let read = source.read_at(hash_offset, &mut hash_buf[..wanted])?;
+        if read == 0 {
+            return Err(GitError::InvalidFormat("truncated pack data".into()));
+        }
+        digest.update(&hash_buf[..read]);
+        hash_offset = hash_offset
+            .checked_add(read as u64)
+            .ok_or_else(|| GitError::InvalidFormat("pack offset overflow".into()))?;
+    }
+    let checksum = digest.finalize()?;
+    let mut trailer = vec![0u8; format.raw_len()];
+    read_source_exact(&source, trailer_offset, &mut trailer, cancel)?;
+    let expected_checksum = ObjectId::from_raw(format, &trailer)?;
+    if checksum != expected_checksum {
+        return Err(GitError::InvalidFormat(format!(
+            "pack checksum mismatch: expected {expected_checksum}, got {checksum}"
+        )));
+    }
+
+    let mut scanned = Vec::with_capacity(count.min(PACK_OBJECT_COUNT_PREALLOC_CAP));
+    let mut offset = 12u64;
+    for _ in 0..count {
+        cancel.check()?;
+        if offset >= trailer_offset {
+            return Err(GitError::InvalidFormat(
+                "pack entry runs into trailer".into(),
+            ));
+        }
+        let available = usize::try_from((trailer_offset - offset).min(64)).unwrap_or(64);
+        let mut prefix = [0u8; 64];
+        read_source_exact(&source, offset, &mut prefix[..available], cancel)?;
+        let mut cursor = 0usize;
+        let header = parse_entry_header(&prefix[..available], &mut cursor)?;
+        match header.kind {
+            PackObjectKind::OfsDelta => {
+                parse_ofs_delta_base_offset(&prefix[..available], &mut cursor, offset)?;
+            }
+            PackObjectKind::RefDelta => {
+                let end = cursor
+                    .checked_add(format.raw_len())
+                    .ok_or_else(|| GitError::InvalidFormat("ref-delta base overflow".into()))?;
+                if end > available {
+                    return Err(GitError::InvalidFormat(
+                        "truncated ref-delta base object id".into(),
+                    ));
+                }
+                ObjectId::from_raw(format, &prefix[cursor..end])?;
+                cursor = end;
+            }
+            _ => {}
+        }
+        let data_offset = offset
+            .checked_add(cursor as u64)
+            .ok_or_else(|| GitError::InvalidFormat("pack entry offset overflow".into()))?;
+        let compressed = scan_zlib_stream(
+            &source,
+            data_offset,
+            trailer_offset,
+            usize::try_from(header.size).unwrap_or(usize::MAX),
+            cancel,
+        )?;
+        let next_offset = data_offset
+            .checked_add(compressed as u64)
+            .ok_or_else(|| GitError::InvalidFormat("pack entry span overflow".into()))?;
+        if next_offset > trailer_offset {
+            return Err(GitError::InvalidFormat(
+                "pack entry runs into trailer".into(),
+            ));
+        }
+        let crc32 = crc32_source(&source, offset, next_offset, cancel)?;
+        scanned.push((offset, next_offset, crc32));
+        offset = next_offset;
+    }
+    if offset != trailer_offset {
+        return Err(GitError::InvalidFormat(format!(
+            "pack has trailing bytes after declared entries: {}",
+            trailer_offset.saturating_sub(offset)
+        )));
+    }
+
+    let mut by_offset = HashMap::with_capacity(index_entries.len());
+    let mut indexed_oids = HashSet::with_capacity(index_entries.len());
+    for entry in index_entries {
+        if !indexed_oids.insert(entry.oid) {
+            return Err(GitError::InvalidFormat(
+                "pack index has duplicate object ids".into(),
+            ));
+        }
+        if by_offset.insert(entry.offset, entry).is_some() {
+            return Err(GitError::InvalidFormat(
+                "pack index has duplicate offsets".into(),
+            ));
+        }
+    }
+    if by_offset.len() != scanned.len() {
+        return Err(GitError::InvalidFormat(format!(
+            "pack/index object count mismatch: {} != {}",
+            scanned.len(),
+            by_offset.len()
+        )));
+    }
+    for (offset, next_offset, crc32) in &scanned {
+        let Some(index_entry) = by_offset.get(offset) else {
+            return Err(GitError::InvalidFormat(format!(
+                "pack index is missing offset {offset}"
+            )));
+        };
+        if index.version >= 2 && index_entry.crc32 != *crc32 {
+            return Err(GitError::InvalidFormat(format!(
+                "pack index CRC mismatch at offset {offset}: expected {:08x}, got {:08x}",
+                index_entry.crc32, crc32
+            )));
+        }
+        if *next_offset <= *offset {
+            return Err(GitError::InvalidFormat("pack entry has empty span".into()));
+        }
+    }
+
+    let mut decoder =
+        BoundedPackDecoder::new(source, format, limits).map_err(pack_read_error_to_git)?;
+    let source_id = decoder.primary_source();
+    let mut bases = RefDeltaBases::new();
+    for entry in index_entries {
+        bases.insert_location(entry.oid, PackObjectLocation::new(source_id, entry.offset));
+    }
+    let mut entries = Vec::with_capacity(scanned.len());
+    for (offset, next_offset, crc32) in scanned {
+        cancel.check()?;
+        let index_entry = by_offset
+            .get(&offset)
+            .ok_or_else(|| GitError::InvalidFormat("pack index offset disappeared".into()))?;
+        let outcome = decoder
+            .read_object_at_with_cancel(offset, &bases, cancel)
+            .map_err(pack_read_error_to_git)?;
+        if outcome.object_id() != index_entry.oid {
+            return Err(GitError::InvalidObject(format!(
+                "pack index object id mismatch at offset {offset}: expected {}, got {}",
+                index_entry.oid,
+                outcome.object_id()
+            )));
+        }
+        entries.push(PackSourceEntry {
+            offset,
+            next_offset,
+            oid: outcome.object_id(),
+            crc32,
+        });
+    }
+    Ok(PackSourceVerification {
+        version,
+        checksum,
+        entries,
+    })
+}
+
+fn pack_read_error_to_git(error: PackReadError) -> GitError {
+    match error {
+        PackReadError::Pack(error) => error,
+        PackReadError::Source(error) => error.into(),
+        PackReadError::Limit(error) => GitError::ResourceLimit {
+            kind: ResourceLimitKind::DecodedObject,
+            limit: error.limit as u64,
+            attempted: error.attempted as u64,
+        },
+        PackReadError::Allocation(error) => GitError::ResourceLimit {
+            kind: ResourceLimitKind::DecodedObject,
+            limit: error.active.saturating_add(error.cached) as u64,
+            attempted: error.requested as u64,
+        },
+    }
+}
+
+fn read_source_exact<S: PackReadSource>(
+    source: &S,
+    mut offset: u64,
+    mut output: &mut [u8],
+    cancel: CancelFlag<'_>,
+) -> Result<()> {
+    while !output.is_empty() {
+        cancel.check()?;
+        let read = source.read_at(offset, output)?;
+        if read == 0 {
+            return Err(GitError::InvalidFormat("truncated pack source".into()));
+        }
+        offset = offset
+            .checked_add(read as u64)
+            .ok_or_else(|| GitError::InvalidFormat("pack source offset overflow".into()))?;
+        output = &mut output[read..];
+    }
+    Ok(())
+}
+
+fn scan_zlib_stream<S: PackReadSource>(
+    source: &S,
+    start: u64,
+    trailer_offset: u64,
+    expected: usize,
+    cancel: CancelFlag<'_>,
+) -> Result<usize> {
+    let mut decompressor = flate2::Decompress::new(true);
+    let mut input = vec![0u8; 256 * 1024];
+    let mut output = [0u8; 32 * 1024];
+    let mut source_offset = start;
+    let mut consumed_total = 0usize;
+    let mut produced_total = 0usize;
+    loop {
+        cancel.check()?;
+        if source_offset >= trailer_offset {
+            return Err(GitError::InvalidObject("truncated zlib stream".into()));
+        }
+        let wanted = usize::try_from((trailer_offset - source_offset).min(input.len() as u64))
+            .unwrap_or(input.len());
+        let read = source.read_at(source_offset, &mut input[..wanted])?;
+        if read == 0 {
+            return Err(GitError::InvalidObject("truncated zlib stream".into()));
+        }
+        let mut input_offset = 0usize;
+        while input_offset < read {
+            cancel.check()?;
+            let before_in = decompressor.total_in();
+            let before_out = decompressor.total_out();
+            let status = decompressor
+                .decompress(
+                    &input[input_offset..read],
+                    &mut output,
+                    flate2::FlushDecompress::None,
+                )
+                .map_err(|error| {
+                    GitError::InvalidObject(format!("zlib inflate failed: {error}"))
+                })?;
+            let consumed =
+                usize::try_from(decompressor.total_in() - before_in).unwrap_or(usize::MAX);
+            let produced =
+                usize::try_from(decompressor.total_out() - before_out).unwrap_or(usize::MAX);
+            input_offset = input_offset.saturating_add(consumed);
+            consumed_total = consumed_total.saturating_add(consumed);
+            produced_total = produced_total.saturating_add(produced);
+            if produced_total > expected {
+                return Err(GitError::InvalidObject(format!(
+                    "pack object declared {expected} bytes, decoded more"
+                )));
+            }
+            if status == flate2::Status::StreamEnd {
+                if produced_total != expected {
+                    return Err(GitError::InvalidObject(format!(
+                        "pack object declared {expected} bytes, decoded {produced_total}"
+                    )));
+                }
+                return Ok(consumed_total);
+            }
+            if consumed == 0 && produced == 0 {
+                return Err(GitError::InvalidObject(
+                    "zlib inflate made no progress".into(),
+                ));
+            }
+        }
+        source_offset = source_offset
+            .checked_add(read as u64)
+            .ok_or_else(|| GitError::InvalidFormat("pack source offset overflow".into()))?;
+    }
+}
+
+fn crc32_source<S: PackReadSource>(
+    source: &S,
+    start: u64,
+    end: u64,
+    cancel: CancelFlag<'_>,
+) -> Result<u32> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut offset = start;
+    let mut buffer = vec![0u8; 256 * 1024];
+    while offset < end {
+        cancel.check()?;
+        let wanted =
+            usize::try_from((end - offset).min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let read = source.read_at(offset, &mut buffer[..wanted])?;
+        if read == 0 {
+            return Err(GitError::InvalidFormat("truncated pack entry".into()));
+        }
+        hasher.update(&buffer[..read]);
+        offset = offset
+            .checked_add(read as u64)
+            .ok_or_else(|| GitError::InvalidFormat("pack source offset overflow".into()))?;
+    }
+    Ok(hasher.finalize())
 }
 
 /// A borrowed in-memory source, useful for parity tests and already-bounded
@@ -876,7 +1227,7 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
         cancel: CancelFlag<'_>,
     ) -> std::result::Result<PackReadOutcome, PackReadError> {
         cancel.check()?;
-        let target_format = self.source_state(location)?.format;
+        self.poll_sources()?;
         let evictions_before = self.cache.evictions;
         let mut stats = PackReadStats::start(self.cache.used);
         if let Some((object, oid, depth)) = self.cache.get(location, cancel)? {
@@ -904,7 +1255,7 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
 
         loop {
             cancel.check()?;
-            self.source_state(current_location)?;
+            self.poll_sources()?;
             if !visited.insert(current_location) {
                 return Err(GitError::InvalidFormat("pack delta cycle detected".into()).into());
             }
@@ -1000,10 +1351,11 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
 
         for delta_entry in deltas.iter().rev() {
             cancel.check()?;
+            self.poll_sources()?;
             if let Some(DeltaBase::Ref(expected_oid)) = delta_entry.base.as_ref() {
                 let actual_oid = match object_oid {
                     Some(oid) if oid.format() == expected_oid.format() => oid,
-                    _ => cancellable_object_id(&object, expected_oid.format(), cancel)?,
+                    _ => self.cancellable_object_id(&object, expected_oid.format(), cancel)?,
                 };
                 if actual_oid != *expected_oid {
                     return Err(GitError::InvalidObject(format!(
@@ -1031,14 +1383,24 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
             let active_bytes = self.checked_materialized_add(base_bytes, delta.len())?;
             let mut resolved =
                 self.allocate_body(result_size, active_bytes, pinned_cache, cancel, &mut stats)?;
-            apply_pack_delta_exact(&object.body, &delta, plan, &mut resolved, cancel)?;
+            apply_pack_delta_exact_with_poll(
+                &object.body,
+                &delta,
+                plan,
+                &mut resolved,
+                cancel,
+                || self.poll_sources(),
+            )?;
             object = Arc::new(EncodedObject::new(object.object_type, resolved));
             object_oid = None;
             pinned_cache = None;
         }
 
-        cancel.check()?;
-        let oid = cancellable_object_id(&object, target_format, cancel)?;
+        let target_format = self.source_state(location)?.format;
+        let oid = match object_oid {
+            Some(oid) if oid.format() == target_format => oid,
+            _ => self.cancellable_object_id(&object, target_format, cancel)?,
+        };
         self.cache.insert(
             location,
             Arc::clone(&object),
@@ -1388,6 +1750,22 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
         Ok(())
     }
 
+    fn poll_sources(&self) -> Result<()> {
+        for source in &self.sources {
+            source.source.poll()?;
+        }
+        Ok(())
+    }
+
+    fn cancellable_object_id(
+        &self,
+        object: &EncodedObject,
+        format: ObjectFormat,
+        cancel: CancelFlag<'_>,
+    ) -> Result<ObjectId> {
+        cancellable_object_id_with_poll(object, format, cancel, || self.poll_sources())
+    }
+
     fn source_state(
         &self,
         location: PackObjectLocation,
@@ -1454,7 +1832,20 @@ fn cancellable_object_id(
     format: ObjectFormat,
     cancel: CancelFlag<'_>,
 ) -> Result<ObjectId> {
+    cancellable_object_id_with_poll(object, format, cancel, || Ok(()))
+}
+
+fn cancellable_object_id_with_poll<F>(
+    object: &EncodedObject,
+    format: ObjectFormat,
+    cancel: CancelFlag<'_>,
+    mut poll: F,
+) -> Result<ObjectId>
+where
+    F: FnMut() -> Result<()>,
+{
     cancel.check()?;
+    poll()?;
     let mut digest = StreamingDigest::new(format);
     digest.update(object.object_type.as_str().as_bytes());
     digest.update(b" ");
@@ -1463,9 +1854,11 @@ fn cancellable_object_id(
     digest.update(b"\0");
     for chunk in object.body.chunks(INFLATE_CHUNK_BYTES) {
         cancel.check()?;
+        poll()?;
         digest.update(chunk);
     }
     cancel.check()?;
+    poll()?;
     digest.finalize()
 }
 
@@ -1484,6 +1877,8 @@ fn object_type_for_entry(kind: PackObjectKind) -> Result<ObjectType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PackFile;
+    use sley_core::AtomicCancel;
 
     fn test_oid() -> ObjectId {
         ObjectId::from_raw(ObjectFormat::Sha1, &[0; 20]).expect("object id")
@@ -1714,5 +2109,44 @@ mod tests {
                 attempted: usize::MAX,
             })
         ));
+    }
+
+    #[test]
+    fn verify_pack_source_rejects_corrupt_pack_checksum() {
+        let format = ObjectFormat::Sha1;
+        let object = EncodedObject::new(ObjectType::Blob, b"payload".to_vec());
+        let written = PackFile::write_undeltified(&[object], format).expect("write pack");
+        let index = PackIndex::parse(&written.index, format).expect("parse index");
+        let mut corrupt = written.pack;
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        let error = verify_pack_source(
+            SlicePackSource::new(&corrupt),
+            format,
+            &index,
+            PackReadLimits::default(),
+            CancelFlag::never(),
+        )
+        .expect_err("corrupt trailer must fail verification");
+        assert!(error.to_string().contains("checksum"), "{error}");
+    }
+
+    #[test]
+    fn verify_pack_source_observes_cancellation_before_decoding() {
+        let format = ObjectFormat::Sha1;
+        let object = EncodedObject::new(ObjectType::Blob, b"payload".to_vec());
+        let written = PackFile::write_undeltified(&[object], format).expect("write pack");
+        let index = PackIndex::parse(&written.index, format).expect("parse index");
+        let source = AtomicCancel::new();
+        source.cancel();
+        let error = verify_pack_source(
+            SlicePackSource::new(&written.pack),
+            format,
+            &index,
+            PackReadLimits::default(),
+            CancelFlag::new(&source),
+        )
+        .expect_err("cancelled verification must stop");
+        assert!(matches!(error, GitError::Cancelled));
     }
 }

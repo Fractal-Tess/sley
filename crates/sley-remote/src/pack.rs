@@ -131,18 +131,14 @@ where
     }
 }
 
-fn write_empty_packfile<W>(format: ObjectFormat, writer: &mut W) -> Result<()>
+pub(crate) fn write_empty_packfile<W>(
+    format: ObjectFormat,
+    writer: &mut W,
+) -> Result<sley_pack::PackWriteSummary>
 where
     W: Write,
 {
-    let inputs: Vec<PackInput<'_>> = Vec::new();
-    PackFile::write_packed_with_known_ids_to_writer(
-        &inputs,
-        format,
-        &PackWriteOptions::new(),
-        writer,
-    )?;
-    Ok(())
+    PackFile::write_packed_with_known_ids_to_writer(&[], format, &PackWriteOptions::new(), writer)
 }
 
 pub(crate) fn push_pack_roots(
@@ -177,7 +173,7 @@ where
         .collect::<Vec<_>>();
     to_send.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
     if to_send.is_empty() {
-        return write_empty_packfile(req.format, writer);
+        return write_empty_packfile(req.format, writer).map(|_| ());
     }
     if to_send.len() >= THIN_PUSH_STREAMING_MIN_OBJECTS {
         let object_count = u32::try_from(to_send.len())

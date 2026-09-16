@@ -58,6 +58,25 @@ use sley_transport::{
 
 use crate::{ProgressSink, PushOutcome, PushRequest};
 
+/// A connected SSH upload/receive-pack byte stream.
+///
+/// Implementations own authentication, host-key verification, cancellation,
+/// and connection cleanup. Sley's protocol code only consumes the stream.
+pub trait SshStream: Read + Write + Send {
+    fn finish(&mut self) -> Result<()>;
+}
+
+/// Connector seam for embedders that cannot use Sley's subprocess transport.
+pub trait SshTransport: Send + Sync {
+    fn open(
+        &self,
+        remote: &RemoteUrl,
+        service: GitService,
+        options: SshTransportOptions,
+        service_command: Option<&str>,
+    ) -> Result<Box<dyn SshStream>>;
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SshTransportOptions {
     pub variant: Option<SshCommandVariant>,
@@ -1130,6 +1149,89 @@ pub fn install_fetch_pack_via_ssh_upload_pack(
     install_result
 }
 
+/// Install an upload-pack response using an injected bidirectional SSH stream.
+pub fn install_fetch_pack_via_ssh_upload_pack_with_transport(
+    policy: &crate::RemotePolicy,
+    request: SshFetchPackRequest<'_>,
+    progress: &mut dyn ProgressSink,
+    cancel: CancelFlag<'_>,
+    transport: &dyn SshTransport,
+) -> Result<Vec<ProtocolV2FetchShallowInfo>> {
+    if request.wants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let local_db = FileObjectDatabase::from_git_dir(request.git_dir, request.format);
+    if request.deepen.is_none() && all_wants_present(&local_db, &request.wants)? {
+        return Ok(Vec::new());
+    }
+    let upload_request = UploadPackRequest {
+        wants: request.wants,
+        capabilities: ssh_shallow_request_capabilities(request.deepen),
+        shallow: request.shallow,
+        deepen: request.deepen,
+        ..UploadPackRequest::default()
+    };
+    let haves = request.haves.clone().map(Ok).unwrap_or_else(|| {
+        crate::local::local_have_oids(policy, request.git_dir, request.format)
+    })?;
+    let mut stream = transport.open(
+        request.remote,
+        GitService::UploadPack,
+        request.command_options,
+        request.upload_pack_command,
+    )?;
+    read_ref_advertisement_set(request.format, &mut stream)?;
+    write_upload_pack_request(&mut stream, Some(&upload_request))?;
+    write_upload_pack_negotiation_request(
+        &mut stream,
+        &UploadPackNegotiationRequest { haves, done: true },
+    )?;
+    let install_result = if request.deepen.is_some() {
+        if request.promisor {
+            install_upload_pack_shallow_raw_promisor_response_from_reader_with_cancel(
+                request.format,
+                &mut stream,
+                &local_db,
+                request.max_input_size,
+                cancel,
+            )
+            .map(|(shallow_info, _)| shallow_info)
+        } else {
+            install_upload_pack_shallow_raw_response_from_reader_with_cancel(
+                request.format,
+                &mut stream,
+                &ProgressInstaller::new(&local_db, progress),
+                request.max_input_size,
+                cancel,
+            )
+            .map(|(shallow_info, _)| shallow_info)
+        }
+    } else if request.promisor {
+        install_upload_pack_raw_promisor_response_from_reader_with_cancel(
+            request.format,
+            &mut stream,
+            &local_db,
+            request.max_input_size,
+            cancel,
+        )
+        .map(|_| Vec::new())
+    } else {
+        install_upload_pack_raw_response_from_reader_with_cancel(
+            request.format,
+            &mut stream,
+            &ProgressInstaller::new(&local_db, progress),
+            request.max_input_size,
+            cancel,
+        )
+        .map(|_| Vec::new())
+    };
+    let finish_result = stream.finish();
+    match (install_result, finish_result) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
+}
 fn all_wants_present(db: &FileObjectDatabase, wants: &[ObjectId]) -> Result<bool> {
     for want in wants {
         if !db.contains(want)? {
@@ -1216,6 +1318,51 @@ pub fn ssh_upload_pack_advertisements_with_command(
         .transpose()?
         .unwrap_or_default();
     Ok((set.refs, features))
+}
+/// Discover v0/v1/v2 upload-pack advertisements through an injected SSH transport.
+pub fn discover_ssh_upload_pack_advertisements_with_transport(
+    remote: &RemoteUrl,
+    options: SshTransportOptions,
+    service_command: Option<&str>,
+    transport: &dyn SshTransport,
+) -> Result<SshUploadPackDiscovery> {
+    let mut stream = transport.open(remote, GitService::UploadPack, options, service_command)?;
+    let frames = sley_protocol::read_pkt_line_frames_until_flush(&mut stream)?;
+    let (set, object_format, features) = if matches!(
+        frames.first(),
+        Some(sley_protocol::PktLineFrame::Data(line))
+            if line.strip_suffix(b"\n").unwrap_or(line) == b"version 2"
+    ) {
+        let handshake = sley_protocol::parse_protocol_v2_advertisement(&frames)?;
+        let object_format = sley_protocol::protocol_v2_object_format(&handshake.capabilities)?;
+        let request =
+            crate::protocol::protocol_v2_ls_refs_command_request(object_format, &handshake)?;
+        sley_protocol::write_protocol_v2_command_request(&mut stream, &request)?;
+        stream.flush()?;
+        let set = sley_protocol::read_protocol_v2_ls_refs_response_as_ref_advertisement_set(
+            object_format,
+            &mut stream,
+        )?;
+        let features = crate::protocol::upload_pack_features_from_v2(&handshake, &set.refs)?;
+        (set, object_format, features)
+    } else {
+        let (set, object_format) = crate::parse_discovered_upload_pack_advertisements(&frames)?;
+        let features = set
+            .refs
+            .first()
+            .map(|advertisement| parse_upload_pack_features(&advertisement.capabilities))
+            .transpose()?
+            .unwrap_or_default();
+        (set, object_format, features)
+    };
+    stream.write_all(b"0000")?;
+    stream.flush()?;
+    stream.finish()?;
+    Ok(SshUploadPackDiscovery {
+        refs: set.refs,
+        features,
+        object_format,
+    })
 }
 
 /// Discover upload-pack capabilities and object format before creating a clone.

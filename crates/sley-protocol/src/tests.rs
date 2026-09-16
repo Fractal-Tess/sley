@@ -3235,7 +3235,7 @@ fn upload_pack_features_parse_encode_and_validate_request() {
         capabilities
     );
 
-    let request = UploadPackRequest {
+    let mut request = UploadPackRequest {
         wants: vec![
             ObjectId::from_hex(
                 ObjectFormat::Sha1,
@@ -3276,13 +3276,20 @@ fn upload_pack_features_parse_encode_and_validate_request() {
             )
             .expect("test operation should succeed"),
         ],
-        deepen: Some(5),
+        deepen: None,
+        deepen_relative: false,
         deepen_since: Some(1_710_000_000),
         deepen_not: vec!["refs/tags/base".into()],
         filter: Some("blob:none".into()),
     };
     validate_upload_pack_request_features(&features, &request)
         .expect("test operation should succeed");
+    request.deepen = Some(5);
+    assert!(validate_upload_pack_request_features(&features, &request).is_err());
+    request.deepen_since = None;
+    request.deepen_not.clear();
+    validate_upload_pack_request_features(&features, &request)
+        .expect("depth-based deepening is valid without since/not constraints");
 }
 
 #[test]
@@ -3421,7 +3428,10 @@ fn upload_pack_raw_response_builder_filters_unknown_haves_and_builds_pack() {
 
     assert_eq!(
         response.acknowledgments,
-        vec![UploadPackAcknowledgment::Nak]
+        vec![UploadPackAcknowledgment::Ack {
+            oid: known_have,
+            status: None,
+        }]
     );
     assert_eq!(response.packfile, b"PACKmock");
 }
@@ -3515,6 +3525,7 @@ fn upload_pack_request_parses_and_encodes_initial_fetch_request() {
             ],
             shallow: vec![shallow],
             deepen: None,
+            deepen_relative: false,
             deepen_since: Some(1_710_000_000),
             deepen_not: vec!["refs/tags/base".into()],
             filter: Some("blob:none".into()),
@@ -4311,6 +4322,22 @@ fn upload_pack_shallow_info_response_rejects_malformed_sections() {
         parse_upload_pack_shallow_info_and_raw_packfile_response(ObjectFormat::Sha1, &no_pack)
             .is_err()
     );
+}
+
+#[test]
+fn receive_pack_accepts_git_send_pack_capability_delimiter() {
+    let frames = [
+        PktLineFrame::Data(
+            b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/client\0 report-status side-band-64k\n".to_vec(),
+        ),
+        PktLineFrame::Flush,
+    ];
+    let request = parse_receive_pack_request(ObjectFormat::Sha1, &frames)
+        .expect("Git send-pack's NUL-space capability delimiter is valid");
+    let features = parse_receive_pack_features(&request.capabilities)
+        .expect("negotiated capabilities should parse");
+    assert!(features.report_status);
+    assert!(features.side_band_64k);
 }
 
 #[test]
@@ -7060,11 +7087,32 @@ fn protocol_v2_ls_refs_records_bridge_unborn_head_symref_and_empty() {
         symref_target: Some("refs/heads/main".into()),
         attributes: Vec::new(),
     }];
-    assert!(protocol_v2_ls_refs_records_to_ref_advertisement_set(&records).is_err());
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let set = protocol_v2_ls_refs_records_to_ref_advertisement_set(format, &records)
+            .expect("preserve unborn HEAD metadata");
+        assert_eq!(set.refs[0].oid, ObjectId::null(format));
+        assert_eq!(
+            parse_upload_pack_features(&set.refs[0].capabilities)
+                .unwrap()
+                .symrefs,
+            vec!["HEAD:refs/heads/main".to_owned()]
+        );
+        assert!(
+            plan_fetch_ref_updates(
+                format,
+                &set.refs,
+                &[parse_refspec("+refs/*:refs/*").unwrap()],
+                false,
+            )
+            .unwrap()
+            .is_empty(),
+            "unborn metadata must not become a fetchable reference"
+        );
+    }
 
     // An empty ls-refs response bridges to an empty v2 set.
     assert_eq!(
-        protocol_v2_ls_refs_records_to_ref_advertisement_set(&[])
+        protocol_v2_ls_refs_records_to_ref_advertisement_set(ObjectFormat::Sha1, &[])
             .expect("test operation should succeed"),
         RefAdvertisementSet {
             protocol: ProtocolVersion::V2,
@@ -7094,7 +7142,7 @@ fn protocol_v2_ls_refs_records_bridge_unborn_head_symref_and_empty() {
             attributes: Vec::new(),
         }),
     ];
-    let set = protocol_v2_ls_refs_records_to_ref_advertisement_set(&records)
+    let set = protocol_v2_ls_refs_records_to_ref_advertisement_set(ObjectFormat::Sha1, &records)
         .expect("test operation should succeed");
     assert_eq!(
         set,

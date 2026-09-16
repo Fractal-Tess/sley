@@ -20,6 +20,7 @@ sley-pack.workspace = true
 sley-procinfo.workspace = true
 sley-refs.workspace = true
 sley-rev.workspace = true
+tracing = "0.1.41"
 sley-worktree.workspace = true
 
 [lints]

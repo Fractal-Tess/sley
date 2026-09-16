@@ -197,6 +197,8 @@ pub struct CloneServices<'a> {
     pub credentials: &'a mut dyn CredentialProvider,
     /// Progress sink for fetch progress/prune notices.
     pub progress: &'a mut dyn ProgressSink,
+    /// Optional native SSH connector. `None` retains Sley's subprocess SSH.
+    pub ssh_transport: Option<&'a dyn crate::ssh::SshTransport>,
     /// Cooperative cancel for mid-transfer pack install (passed into fetch).
     /// Use [`sley_core::CancelFlag::never_dyn`] when cancel is not wired.
     pub cancel: DynCancelFlag<'a>,
@@ -345,18 +347,16 @@ fn clone_impl(
         options: &fetch_options,
         validation: None,
     };
-    // Hand progress+cancel into fetch as an OperationContext-shaped pair so
-    // cancel mid-pack still reaches the install path through FetchServices.
-    let ctx = crate::OperationContext::new(services.progress, services.cancel);
     let fetch_services = crate::fetch::FetchServices {
         credentials: services.credentials,
-        progress: ctx.progress,
+        progress: &mut *services.progress,
         ref_hook: None,
-        cancel: ctx.cancel,
+        ssh_transport: services.ssh_transport,
+        cancel: services.cancel,
     };
     #[cfg(feature = "http")]
     let fetch_outcome =
-        crate::fetch::fetch_with_http_client(fetch_request, fetch_services, http_client)?;
+        crate::fetch::fetch_with_clients(fetch_request, fetch_services, http_client)?;
     #[cfg(not(feature = "http"))]
     let fetch_outcome = fetch(fetch_request, fetch_services)?;
 
@@ -890,6 +890,7 @@ fn clone_fetch_options(options: CloneFetchOptions<'_>) -> FetchOptions {
         upload_pack_command,
     } = options;
     FetchOptions {
+        include_remote_head: false,
         policy,
         // Clone keeps fetch bookkeeping quiet, but an explicitly/resolved
         // enabled transfer-progress policy must reach the progress sink.

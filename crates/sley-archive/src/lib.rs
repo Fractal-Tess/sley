@@ -500,9 +500,12 @@ pub fn write_tar_gz_archive_full<W>(
 where
     W: Write + ?Sized,
 {
-    let mut tar = Vec::new();
+    let mut encoder = flate2::GzBuilder::new()
+        .mtime(0)
+        .operating_system(3)
+        .write(writer, flate2::Compression::new(compression_level.min(9)));
     write_tar_archive_inner(
-        &mut tar,
+        &mut encoder,
         reader,
         format,
         tree_oid,
@@ -510,13 +513,7 @@ where
         Some(convert),
         extra,
     )?;
-    let mut encoder = flate2::GzBuilder::new().mtime(0).operating_system(3).write(
-        Vec::new(),
-        flate2::Compression::new(compression_level.min(9)),
-    );
-    encoder.write_all(&tar).map_err(GitError::from)?;
-    let gz = encoder.finish().map_err(GitError::from)?;
-    writer.write_all(&gz)?;
+    encoder.finish().map_err(GitError::from)?;
     Ok(())
 }
 

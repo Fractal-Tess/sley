@@ -21,6 +21,7 @@
 //! leaf plumbing crates, so the dependency graph stays acyclic.
 
 pub mod count_objects;
+pub mod embedder;
 pub mod gc;
 pub mod maintenance;
 pub mod midx;

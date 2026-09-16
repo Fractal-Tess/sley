@@ -36,8 +36,8 @@ use sley_pack::{MultiPackIndex, PackFile, PackIndex};
 use sley_protocol::{
     FetchHeadRecord, ProtocolVersion, ReceivePackCommand, RefAdvertisement, RefAdvertisementSet,
     UploadPackFeatures, parse_refspec, read_fetch_head, read_receive_pack_push_options,
-    read_receive_pack_request, read_ref_advertisement_set, read_upload_pack_negotiation_request,
-    read_upload_pack_request, refspec_map_source, write_ref_advertisement_set,
+    read_receive_pack_request, read_ref_advertisement_set, refspec_map_source,
+    write_ref_advertisement_set,
 };
 use sley_refs::{
     FileRefStore, PackRefDecision, Ref, RefTransactionHookUpdate, RefTransactionPhase, RefUpdate,

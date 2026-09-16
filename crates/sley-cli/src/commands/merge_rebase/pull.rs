@@ -1064,6 +1064,7 @@ pub(crate) fn cmd_pull(cli_session: &crate::session::CliSession, args: &[String]
         ensure_pull_rebase_clean_without_autostash(&git_dir, &worktree_root, format)?;
     }
     let fetch_options = FetchOptions {
+        include_remote_head: false,
         policy: cli_session.remote_policy.clone(),
         quiet: verbosity < 0,
         progress: None,

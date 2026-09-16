@@ -71,7 +71,8 @@ pub fn gc_run_locked(
         gc_before_repack(services, git_dir, common_git_dir, format, config)?;
     }
 
-    let roots = repack_traversal_roots(git_dir, common_git_dir, format, services.replace_objects)?;
+    let pack_snapshot = gc_pack_paths(common_git_dir)?;
+    let roots = repack_traversal_roots(git_dir, common_git_dir, format, false)?;
     let keep_pack_stems = gc_keep_pack_stems(common_git_dir, config, options)?;
     let resolved_max_cruft_size = options
         .max_cruft_size
@@ -97,7 +98,8 @@ pub fn gc_run_locked(
     trace_gc_repack(services, &trace_args);
     match gc_plan.mode {
         sley_odb::GcRepackMode::Incremental => {
-            if let Some(result) = sley_odb::repack_loose_objects(common_git_dir, format)? {
+            if let Some(mut result) = sley_odb::repack_loose_objects(common_git_dir, format)? {
+                limit_repack_obsolete_packs(&mut result, &pack_snapshot);
                 sley_odb::install_repack_result(common_git_dir, format, &result, true)?;
             }
         }
@@ -107,17 +109,18 @@ pub fn gc_run_locked(
                 local: true,
                 force_rewrite: false,
                 pack_kept_objects: false,
-                keep_pack_stems,
+                keep_pack_stems: keep_pack_stems.clone(),
             };
-            if let Some(result) = sley_odb::repack_reachable_objects_with_options(
+            if let Some(mut result) = sley_odb::repack_reachable_objects_with_options(
                 common_git_dir,
                 format,
                 &roots,
                 &repack_options,
             )? {
+                limit_repack_obsolete_packs(&mut result, &pack_snapshot);
                 sley_odb::install_repack_result(common_git_dir, format, &result, true)?;
             }
-            gc_remove_cruft_packs(common_git_dir)?;
+            gc_remove_cruft_packs(common_git_dir, &pack_snapshot)?;
             if let Some(spec) = prune_expire.as_deref() {
                 let expire = parse_prune_expire(spec, "gc.pruneExpire")?;
                 gc_prune_expired_loose(common_git_dir, format, &roots, expire)?;
@@ -135,7 +138,7 @@ pub fn gc_run_locked(
                 pack_kept_objects: false,
                 keep_pack_stems,
             };
-            let result = repack_cruft_with_lazy_recent_hooks(
+            let mut result = repack_cruft_with_lazy_recent_hooks(
                 common_git_dir,
                 format,
                 &roots,
@@ -146,6 +149,7 @@ pub fn gc_run_locked(
                     ..sley_odb::CruftPackOptions::default()
                 },
             )?;
+            limit_cruft_obsolete_packs(&mut result, &pack_snapshot);
             sley_odb::install_cruft_repack_result_with_expire_to(
                 common_git_dir,
                 format,
@@ -165,8 +169,14 @@ pub fn gc_run_locked(
         }
         sley_odb::GcRepackMode::Reachable => {
             // gc.cruftPacks=false: repack reachable objects, then prune loose
-            // unreachable objects older than gc.pruneExpire/--prune.
             let filtered_repack = config.get("gc", None, "repackFilter") == Some("blob:none");
+            // unreachable objects older than gc.pruneExpire/--prune.
+            let repack_options = sley_odb::RepackOptions {
+                local: true,
+                force_rewrite: false,
+                pack_kept_objects: false,
+                keep_pack_stems: keep_pack_stems.clone(),
+            };
             if filtered_repack {
                 gc_repack_blob_none_filter(
                     common_git_dir,
@@ -176,18 +186,13 @@ pub fn gc_run_locked(
                     config.get("gc", None, "repackFilterTo"),
                 )?;
             } else {
-                let repack_options = sley_odb::RepackOptions {
-                    local: true,
-                    force_rewrite: false,
-                    pack_kept_objects: false,
-                    keep_pack_stems: keep_pack_stems.clone(),
-                };
-                if let Some(result) = sley_odb::repack_reachable_objects_with_options(
+                if let Some(mut result) = sley_odb::repack_reachable_objects_with_options(
                     common_git_dir,
                     format,
                     &roots,
                     &repack_options,
                 )? {
+                    limit_repack_obsolete_packs(&mut result, &pack_snapshot);
                     gc_unpack_recent_unreachable_from_repack(
                         common_git_dir,
                         format,
@@ -222,11 +227,14 @@ pub fn gc_run_locked(
     if options.auto && store.uses_reftable()? && store.reftable_table_count()? > 2 {
         store.compact_reftable_stack()?;
     }
-    if let Some(result) = sley_odb::repack_promisor_objects(common_git_dir, format)? {
+    if let Some(mut result) = sley_odb::repack_promisor_objects(common_git_dir, format)? {
+        limit_repack_obsolete_packs(&mut result, &pack_snapshot);
         sley_odb::install_repack_result(common_git_dir, format, &result, true)?;
     }
-    gc_clean_pack_garbage(&repository_objects_dir(common_git_dir).join("pack"))?;
-    (services.update_server_info)()?;
+    gc_clean_pack_garbage(
+        &repository_objects_dir(common_git_dir).join("pack"),
+        &pack_snapshot,
+    )?;
     if gc_write_commit_graph(config) {
         let progress = if gc_progress_requested(options) {
             "--progress"
@@ -337,13 +345,7 @@ pub fn gc_before_repack(
     let reflog_expire_never = is_config_never(config, "gc", "reflogExpire");
     let reflog_unreachable_never = is_config_never(config, "gc", "reflogExpireUnreachable");
     if !(reflog_expire_never && reflog_unreachable_never) {
-        let mut expire_args = vec!["--all".to_string()];
-        if reflog_expire_never {
-            expire_args.push("--expire=never".to_string());
-        }
-        if reflog_unreachable_never {
-            expire_args.push("--expire-unreachable=never".to_string());
-        }
+        let expire_args = vec!["--all".to_string()];
         crate::trace_line(
             services,
             "builtin/gc.c:0",
@@ -907,7 +909,7 @@ fn gc_pack_recent_unreachable_loose(
     Ok(())
 }
 
-fn gc_clean_pack_garbage(pack_dir: &Path) -> Result<()> {
+fn gc_clean_pack_garbage(pack_dir: &Path, snapshot: &HashSet<PathBuf>) -> Result<()> {
     let Ok(entries) = fs::read_dir(pack_dir) else {
         return Ok(());
     };
@@ -934,6 +936,9 @@ fn gc_clean_pack_garbage(pack_dir: &Path) -> Result<()> {
             continue;
         }
         if let Some(idx) = &stem.idx {
+            if !snapshot.contains(&idx.with_extension("pack")) {
+                continue;
+            }
             remove_pack_garbage_file(idx)?;
             if let Some(keep) = &stem.keep {
                 remove_pack_garbage_file(keep)?;
@@ -943,7 +948,7 @@ fn gc_clean_pack_garbage(pack_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn gc_remove_cruft_packs(common_git_dir: &Path) -> Result<()> {
+fn gc_remove_cruft_packs(common_git_dir: &Path, snapshot: &HashSet<PathBuf>) -> Result<()> {
     let pack_dir = repository_objects_dir(common_git_dir).join("pack");
     let Ok(entries) = fs::read_dir(&pack_dir) else {
         return Ok(());
@@ -953,6 +958,7 @@ fn gc_remove_cruft_packs(common_git_dir: &Path) -> Result<()> {
         let path = entry?.path();
         if path.extension().and_then(|ext| ext.to_str()) == Some("mtimes")
             && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+            && snapshot.contains(&path.with_extension("pack"))
         {
             stems.push(stem.to_string());
         }
@@ -968,6 +974,35 @@ fn gc_remove_cruft_packs(common_git_dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn gc_pack_paths(common_git_dir: &Path) -> Result<HashSet<PathBuf>> {
+    let pack_dir = repository_objects_dir(common_git_dir).join("pack");
+    let Ok(entries) = fs::read_dir(pack_dir) else {
+        return Ok(HashSet::new());
+    };
+    let mut paths = HashSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("pack") {
+            paths.insert(path);
+        }
+    }
+    Ok(paths)
+}
+
+fn limit_repack_obsolete_packs(result: &mut sley_odb::RepackResult, snapshot: &HashSet<PathBuf>) {
+    result.obsolete_packs.retain(|path| snapshot.contains(path));
+}
+
+fn limit_cruft_obsolete_packs(
+    result: &mut sley_odb::CruftRepackResult,
+    snapshot: &HashSet<PathBuf>,
+) {
+    result.obsolete_packs.retain(|path| snapshot.contains(path));
+    result
+        .obsolete_cruft_packs
+        .retain(|path| snapshot.contains(path));
 }
 
 fn remove_pack_garbage_file(path: &Path) -> Result<()> {

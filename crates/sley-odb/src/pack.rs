@@ -720,6 +720,15 @@ impl FileObjectDatabase {
         &self.objects_dir
     }
 
+    /// Object directories consulted after the repository's primary store.
+    ///
+    /// These paths are exposed for integrity tooling so alternate stores are
+    /// checked physically rather than being treated as an abstract lookup
+    /// fallback.
+    pub fn alternate_object_dirs(&self) -> &[PathBuf] {
+        &self.alternates
+    }
+
     pub fn new(objects_dir: impl Into<PathBuf>, format: ObjectFormat) -> Self {
         let objects_dir = objects_dir.into();
         let alternates = alternate_object_dirs(&objects_dir);

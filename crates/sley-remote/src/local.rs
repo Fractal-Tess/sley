@@ -11,7 +11,7 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{Cursor, ErrorKind, Read};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,21 +35,23 @@ use sley_protocol::{
     ProtocolV2LsRefsRecord, ProtocolV2LsRefsRef, ProtocolV2LsRefsRequest, ProtocolVersion,
     ReceivePackCommand, ReceivePackCommandStatus, ReceivePackFeatures, ReceivePackPushRequest,
     ReceivePackPushRequestHeader, ReceivePackReportStatus, ReceivePackRequest,
-    ReceivePackUnpackStatus, RefAdvertisement, SideBandChannel, SideBandPacket,
-    StreamingSidebandWriter, TransportHandshake, UploadPackAckStatus, UploadPackAcknowledgment,
-    UploadPackFeatures, UploadPackNegotiationRequest, UploadPackPackfileResponse,
-    UploadPackRawPackfileResponse, UploadPackRequest, apply_receive_pack_push_request,
-    build_upload_pack_raw_packfile_response, classify_protocol_v2_command_request,
-    encode_protocol_v2_fetch_capability, encode_protocol_v2_ls_refs_capability,
-    encode_receive_pack_features, encode_upload_pack_features, prepare_upload_pack_response,
+    ReceivePackUnpackStatus, RefAdvertisement, RefAdvertisementSet, SideBandChannel,
+    SideBandPacket, StreamingSidebandWriter, TransportHandshake, UploadPackAckStatus,
+    UploadPackAcknowledgment, UploadPackFeatures, UploadPackNegotiationRequest,
+    UploadPackPackfileResponse, UploadPackRawPackfileResponse, UploadPackRequest,
+    apply_receive_pack_push_request, build_upload_pack_raw_packfile_response,
+    classify_protocol_v2_command_request, encode_protocol_v2_fetch_capability,
+    encode_protocol_v2_ls_refs_capability, encode_receive_pack_features,
+    encode_upload_pack_features, parse_upload_pack_features, prepare_upload_pack_response,
     protocol_v2_ls_refs_records_to_ref_advertisement_set, read_protocol_v2_command_request,
     read_upload_pack_acknowledgment, read_upload_pack_negotiation_request,
-    read_upload_pack_request, validate_receive_pack_push_request_features, write_error_line,
-    write_pkt_line_frame, write_pkt_line_payload, write_protocol_v2_advertisement,
-    write_protocol_v2_command_request, write_protocol_v2_fetch_request,
-    write_protocol_v2_fetch_response, write_protocol_v2_fetch_response_with_streaming_packfile,
-    write_protocol_v2_ls_refs_response, write_upload_pack_acknowledgment,
-    write_upload_pack_negotiation_request, write_upload_pack_request,
+    read_upload_pack_request, validate_receive_pack_push_request_features,
+    validate_upload_pack_deepen_request, write_error_line, write_pkt_line_frame,
+    write_pkt_line_payload, write_protocol_v2_advertisement, write_protocol_v2_command_request,
+    write_protocol_v2_fetch_request, write_protocol_v2_fetch_response,
+    write_protocol_v2_fetch_response_with_streaming_packfile, write_protocol_v2_ls_refs_response,
+    write_upload_pack_acknowledgment, write_upload_pack_negotiation_request,
+    write_upload_pack_request,
 };
 use sley_refs::{
     DeleteRef, FileRefStore, Ref, RefDeletePrecondition, RefPrecondition, RefTarget, ReflogEntry,
@@ -90,6 +92,7 @@ pub fn upload_pack_features(
     format: ObjectFormat,
 ) -> Result<UploadPackFeatures> {
     let store = FileRefStore::new(git_dir, format);
+    let config = sley_config::read_repo_config(git_dir, None).unwrap_or_default();
     let mut symrefs = Vec::new();
     let head_name = policy.namespace.expand("HEAD");
     if let Some(RefTarget::Symbolic(target)) = store.read_ref(&head_name)? {
@@ -105,6 +108,16 @@ pub fn upload_pack_features(
     Ok(UploadPackFeatures {
         object_format: Some(format),
         side_band_64k: true,
+        shallow: true,
+        deepen_relative: true,
+        deepen_since: true,
+        deepen_not: true,
+        allow_tip_sha1_in_want: config
+            .get_bool("uploadpack", None, "allowtipsha1inwant")
+            .unwrap_or(false),
+        allow_reachable_sha1_in_want: config
+            .get_bool("uploadpack", None, "allowreachablesha1inwant")
+            .unwrap_or(false),
         symrefs,
         ..UploadPackFeatures::default()
     })
@@ -168,6 +181,13 @@ pub fn upload_pack_from_local_repository(
     haves: HashSet<ObjectId>,
 ) -> Result<UploadPackRawPackfileResponse> {
     let db = FileObjectDatabase::from_git_dir(git_dir, format);
+    validate_upload_pack_wants(
+        &crate::RemotePolicy::default(),
+        git_dir,
+        format,
+        features,
+        &request.wants,
+    )?;
     build_upload_pack_raw_packfile_response(
         features,
         request,
@@ -175,10 +195,82 @@ pub fn upload_pack_from_local_repository(
         |oid| db.contains(oid),
         |wants, known_haves| {
             let excluded = collect_reachable_object_ids(&db, format, known_haves)?;
-            build_reachable_pack(&db, format, wants, &excluded)
-                .map(|pack| pack.map(|pack| pack.pack))
+            let generated = build_reachable_pack(&db, format, wants, &excluded)?;
+            encoded_upload_pack(format, generated).map(Some)
         },
     )
+}
+
+fn local_upload_pack_deepen_plan(
+    git_dir: &Path,
+    format: ObjectFormat,
+    request: &UploadPackRequest,
+) -> Result<Option<LocalDeepenPlan>> {
+    validate_upload_pack_deepen_request(request)?;
+    let Some(depth) = request.deepen else {
+        if request.deepen_since.is_none() && request.deepen_not.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(compute_local_deepen_by_rev_list(
+            &FileObjectDatabase::from_git_dir(git_dir, format),
+            format,
+            &request.wants,
+            request.shallow.clone(),
+            request
+                .deepen_since
+                .map(|value| {
+                    i64::try_from(value).map_err(|_| {
+                        GitError::InvalidFormat(format!("invalid deepen-since timestamp {value}"))
+                    })
+                })
+                .transpose()?,
+            &resolve_deepen_not_names(git_dir, format, &request.deepen_not)?,
+        )?));
+    };
+    Ok(Some(compute_local_deepen(
+        &FileObjectDatabase::from_git_dir(git_dir, format),
+        format,
+        &request.wants,
+        request.shallow.clone(),
+        depth,
+        request.deepen_relative,
+    )?))
+}
+
+fn resolve_deepen_not_names(
+    git_dir: &Path,
+    format: ObjectFormat,
+    names: &[String],
+) -> Result<Vec<ObjectId>> {
+    let advertisements =
+        local_fetch_advertisements(&crate::RemotePolicy::default(), git_dir, format)?;
+    let mut resolved = Vec::with_capacity(names.len());
+    for name in names {
+        let matches: Vec<&RefAdvertisement> = advertisements
+            .iter()
+            .filter(|advertisement| {
+                advertisement.name == *name
+                    || advertisement.name == format!("refs/tags/{name}")
+                    || advertisement.name == format!("refs/heads/{name}")
+                    || advertisement.name == format!("refs/{name}")
+            })
+            .collect();
+        let advertisement = match matches.as_slice() {
+            [advertisement] => *advertisement,
+            [] => {
+                return Err(GitError::Command(format!(
+                    "git upload-pack: deepen-not is not a ref: {name}"
+                )));
+            }
+            _ => {
+                return Err(GitError::Command(format!(
+                    "git upload-pack: deepen-not is ambiguous: {name}"
+                )));
+            }
+        };
+        resolved.push(advertisement.oid);
+    }
+    Ok(resolved)
 }
 
 /// Serve a v0/v1 upload-pack response directly to `writer`. Raw pack bytes pass
@@ -193,49 +285,295 @@ pub fn write_upload_pack_from_local_repository(
     sideband: bool,
     writer: &mut impl std::io::Write,
 ) -> Result<ReachablePackReuseWrite> {
+    validate_upload_pack_wants(
+        &crate::RemotePolicy::default(),
+        git_dir,
+        format,
+        features,
+        &request.wants,
+    )?;
+    let deepen_plan = local_upload_pack_deepen_plan(git_dir, format, &request)?;
+    write_upload_pack_from_local_repository_inner(
+        git_dir,
+        format,
+        features,
+        request,
+        haves,
+        sideband,
+        writer,
+        deepen_plan,
+        false,
+    )
+}
+
+fn write_upload_pack_from_local_repository_inner(
+    git_dir: &Path,
+    format: ObjectFormat,
+    features: &UploadPackFeatures,
+    request: UploadPackRequest,
+    haves: HashSet<ObjectId>,
+    sideband: bool,
+    writer: &mut impl std::io::Write,
+    deepen_plan: Option<LocalDeepenPlan>,
+    shallow_info_already_sent: bool,
+) -> Result<ReachablePackReuseWrite> {
     let db = FileObjectDatabase::from_git_dir(git_dir, format);
+    if let Some(deepen_plan) = deepen_plan.as_ref()
+        && !shallow_info_already_sent
+    {
+        for update in &deepen_plan.shallow_info {
+            let line = match update {
+                ProtocolV2FetchShallowInfo::Shallow(oid) => format!("shallow {oid}\n"),
+                ProtocolV2FetchShallowInfo::Unshallow(oid) => format!("unshallow {oid}\n"),
+            };
+            write_pkt_line_payload(writer, line.as_bytes())?;
+        }
+        writer.write_all(b"0000")?;
+    }
     let plan = prepare_upload_pack_response(features, request, haves, |oid| db.contains(oid))?;
-    let excluded = collect_reachable_object_ids(&db, format, plan.known_haves)?;
     for acknowledgment in &plan.acknowledgments {
         write_upload_pack_acknowledgment(writer, acknowledgment)?;
     }
-
+    let mut wants = plan.wants;
+    let mut excluded = if let Some(deepen_plan) = deepen_plan.as_ref() {
+        let cut: HashSet<ObjectId> = deepen_plan.client_shallow.iter().copied().collect();
+        let mut excluded =
+            sley_odb::collect_reachable_object_ids_with_cut(&db, format, plan.known_haves, &cut)?;
+        excluded.extend(deepen_plan.client_shallow.iter().copied());
+        excluded
+    } else {
+        collect_reachable_object_ids(&db, format, plan.known_haves)?
+    };
+    if let Some(deepen_plan) = &deepen_plan {
+        wants.extend(deepen_plan.extra_wants.iter().copied());
+        excluded.extend(deepen_plan.excluded.iter().copied());
+    }
     let build = if sideband {
         let build = {
             let mut packfile = StreamingSidebandWriter::new(writer);
-            write_reachable_pack_with_reuse_stats_to_writer(
-                &db,
-                format,
-                plan.wants,
-                &excluded,
-                &mut packfile,
-            )?
+            write_upload_pack_objects(&db, format, wants, &excluded, &mut packfile)?
         };
         std::io::Write::write_all(writer, b"0000")?;
         build
     } else {
-        write_reachable_pack_with_reuse_stats_to_writer(&db, format, plan.wants, &excluded, writer)?
+        write_upload_pack_objects(&db, format, wants, &excluded, writer)?
     };
-    build.ok_or_else(|| GitError::InvalidObject("upload-pack request produced empty pack".into()))
+    Ok(build)
 }
 
-/// The receive-pack capabilities advertised for a local repository: report
-/// status, ref deletion, ofs-delta, push-options, quiet, no-thin, and the object
-/// format.
-pub fn receive_pack_features(format: ObjectFormat) -> ReceivePackFeatures {
+fn encoded_upload_pack(
+    format: ObjectFormat,
+    generated: Option<sley_pack::PackWrite>,
+) -> Result<Vec<u8>> {
+    match generated {
+        Some(pack) => Ok(pack.pack),
+        None => {
+            let mut bytes = Vec::new();
+            crate::pack::write_empty_packfile(format, &mut bytes)?;
+            Ok(bytes)
+        }
+    }
+}
+
+fn write_upload_pack_objects(
+    db: &FileObjectDatabase,
+    format: ObjectFormat,
+    wants: Vec<ObjectId>,
+    excluded: &HashSet<ObjectId>,
+    writer: &mut impl Write,
+) -> Result<ReachablePackReuseWrite> {
+    if let Some(build) =
+        write_reachable_pack_with_reuse_stats_to_writer(db, format, wants, excluded, writer)?
+    {
+        return Ok(build);
+    }
+    let empty = crate::pack::write_empty_packfile(format, writer)?;
+    Ok(ReachablePackReuseWrite {
+        summary: sley_odb::ReachablePackWriteSummary {
+            index: empty.index,
+            checksum: empty.checksum,
+            object_count: empty.entries.len(),
+            delta_count: empty.delta_count,
+            pack_size: empty.pack_size,
+        },
+        reuse: Default::default(),
+    })
+}
+
+/// Serve a complete protocol-v0/v1 upload-pack session, including repeated
+/// have/flush negotiation rounds. Intermediate rounds receive ACK/NAK packets;
+/// the pack is emitted only after `done` (or negotiated `no-done` completion).
+///
+/// A stateless request may end after the shallow-info preflight or after one
+/// complete have/flush negotiation round. A stateful session must remain open
+/// for subsequent negotiation.
+pub fn serve_upload_pack_v0(
+    policy: &crate::RemotePolicy,
+    git_dir: &Path,
+    format: ObjectFormat,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    stateless: bool,
+) -> Result<()> {
+    let _config = sley_config::read_repo_config(git_dir, None)?;
+    let server_features = upload_pack_features(policy, git_dir, format)?;
+    let Some(request) = read_upload_pack_request(format, reader)? else {
+        return Ok(());
+    };
+    let client_features = parse_upload_pack_features(&request.capabilities)?;
+    sley_protocol::validate_upload_pack_request_features(&server_features, &request)?;
+    validate_upload_pack_wants(policy, git_dir, format, &server_features, &request.wants)?;
+    let sideband = upload_pack_request_uses_sideband(&request);
+    let deepen_plan = local_upload_pack_deepen_plan(git_dir, format, &request)?;
+    if let Some(plan) = &deepen_plan {
+        for update in &plan.shallow_info {
+            let line = match update {
+                ProtocolV2FetchShallowInfo::Shallow(oid) => format!("shallow {oid}\n"),
+                ProtocolV2FetchShallowInfo::Unshallow(oid) => format!("unshallow {oid}\n"),
+            };
+            write_pkt_line_payload(writer, line.as_bytes())?;
+        }
+        writer.write_all(b"0000")?;
+        writer.flush()?;
+    }
+    let mut haves = HashSet::new();
+    let db = FileObjectDatabase::from_git_dir(git_dir, format);
+    let mut plain_ack_sent = false;
+    let mut round_complete = false;
+    loop {
+        let Some(frame) = sley_protocol::read_pkt_line_frame(reader)? else {
+            if stateless && (round_complete || (deepen_plan.is_some() && haves.is_empty())) {
+                return Ok(());
+            }
+            return Err(GitError::InvalidFormat(
+                "pkt-line stream ended before upload-pack negotiation terminator".into(),
+            ));
+        };
+        if stateless && round_complete {
+            return Err(GitError::InvalidFormat(
+                "stateless upload-pack request contains multiple negotiation rounds".into(),
+            ));
+        }
+        match frame {
+            PktLineFrame::Data(payload) => {
+                let text = std::str::from_utf8(&payload)
+                    .map_err(|error| GitError::InvalidFormat(error.to_string()))?
+                    .trim_end_matches('\n');
+                if text == "done" {
+                    write_upload_pack_from_local_repository_inner(
+                        git_dir,
+                        format,
+                        &server_features,
+                        request,
+                        haves,
+                        sideband,
+                        writer,
+                        deepen_plan,
+                        true,
+                    )?;
+                    return Ok(());
+                }
+                let oid = text.strip_prefix("have ").ok_or_else(|| {
+                    GitError::InvalidFormat(format!(
+                        "unsupported upload-pack negotiation line {text}"
+                    ))
+                })?;
+                haves.insert(ObjectId::from_hex(format, oid)?);
+            }
+            PktLineFrame::Flush => {
+                let mut known = Vec::new();
+                for oid in &haves {
+                    if db.contains(oid)? {
+                        known.push(*oid);
+                    }
+                }
+                if client_features.no_done && !known.is_empty() {
+                    write_upload_pack_from_local_repository_inner(
+                        git_dir,
+                        format,
+                        &server_features,
+                        request,
+                        haves,
+                        sideband,
+                        writer,
+                        deepen_plan,
+                        true,
+                    )?;
+                    return Ok(());
+                }
+                if client_features.multi_ack_detailed {
+                    for oid in known {
+                        write_upload_pack_acknowledgment(
+                            writer,
+                            &UploadPackAcknowledgment::Ack {
+                                oid,
+                                status: Some(UploadPackAckStatus::Common),
+                            },
+                        )?;
+                    }
+                    write_upload_pack_acknowledgment(writer, &UploadPackAcknowledgment::Nak)?;
+                } else if client_features.multi_ack {
+                    if let Some(oid) = known.first().copied() {
+                        write_upload_pack_acknowledgment(
+                            writer,
+                            &UploadPackAcknowledgment::Ack {
+                                oid,
+                                status: Some(UploadPackAckStatus::Continue),
+                            },
+                        )?;
+                    }
+                    write_upload_pack_acknowledgment(writer, &UploadPackAcknowledgment::Nak)?;
+                } else if !plain_ack_sent {
+                    if let Some(oid) = known.first().copied() {
+                        write_upload_pack_acknowledgment(
+                            writer,
+                            &UploadPackAcknowledgment::Ack { oid, status: None },
+                        )?;
+                        plain_ack_sent = true;
+                    } else {
+                        write_upload_pack_acknowledgment(writer, &UploadPackAcknowledgment::Nak)?;
+                    }
+                }
+                round_complete = true;
+                writer.flush()?;
+            }
+            PktLineFrame::Delimiter | PktLineFrame::ResponseEnd => {
+                return Err(GitError::InvalidFormat(
+                    "upload-pack negotiation contains an invalid control packet".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// Receive-pack capabilities for a local repository. Atomic updates remain
+/// enabled by default; push-options follow `receive.advertisePushOptions`
+/// (default false).
+pub fn receive_pack_features_with_config(
+    format: ObjectFormat,
+    config: &GitConfig,
+) -> ReceivePackFeatures {
     ReceivePackFeatures {
         report_status: true,
         report_status_v2: true,
         delete_refs: true,
         ofs_delta: true,
-        push_options: true,
+        push_options: config
+            .get_bool("receive", None, "advertisepushoptions")
+            .unwrap_or(false),
         quiet: true,
         no_thin: true,
-        atomic: true,
+        atomic: config
+            .get_bool("receive", None, "advertiseatomic")
+            .unwrap_or(true),
         side_band_64k: true,
         object_format: Some(format),
         ..ReceivePackFeatures::default()
     }
+}
+
+pub fn receive_pack_features(format: ObjectFormat) -> ReceivePackFeatures {
+    receive_pack_features_with_config(format, &GitConfig::default())
 }
 
 /// Whether the client negotiated `push-options` (so the caller must read the
@@ -664,6 +1002,67 @@ pub(crate) fn apply_receive_pack_ref_transaction(
         .collect())
 }
 
+/// Apply all accepted receive-pack deletes and updates in one transaction.
+/// This is used for negotiated `atomic` pushes; the ordinary helper retains
+/// Git's two-phase delete-then-update behavior for non-atomic pushes.
+pub(crate) fn apply_receive_pack_ref_transaction_atomic(
+    original_cwd: Option<&std::path::Path>,
+    remote_git_dir: &Path,
+    format: ObjectFormat,
+    store: &FileRefStore,
+    updates: &[ReceivePackCommand],
+    all_commands: &[ReceivePackCommand],
+) -> Result<HashSet<String>> {
+    let updates = canonical_receive_pack_update_commands(store, updates)?;
+    let deletes = all_commands
+        .iter()
+        .filter(|command| command.new_id.is_null())
+        .collect::<Vec<_>>();
+    maybe_update_worktrees_for_update_instead(
+        original_cwd,
+        remote_git_dir,
+        format,
+        store,
+        &updates,
+    )?;
+    let log_updates = receive_pack_log_all_ref_updates(remote_git_dir);
+    let mut transaction = store.transaction();
+    for command in &deletes {
+        transaction.delete_with_precondition(
+            command.name.clone(),
+            RefDeletePrecondition::Direct((!command.old_id.is_null()).then_some(command.old_id)),
+            None,
+        );
+    }
+    for command in &updates {
+        let precondition = if command.old_id.is_null() {
+            RefPrecondition::MustNotExist
+        } else {
+            RefPrecondition::MustExistAndMatch(RefTarget::Direct(command.old_id))
+        };
+        let reflog = if log_updates && receive_pack_should_write_reflog(&command.name) {
+            Some(receive_pack_reflog_entry(
+                format,
+                command.old_id,
+                command.new_id,
+            ))
+        } else {
+            None
+        };
+        transaction.update_to(
+            command.name.clone(),
+            RefTarget::Direct(command.new_id),
+            precondition,
+            reflog,
+        );
+    }
+    transaction.commit()?;
+    Ok(deletes
+        .into_iter()
+        .map(|command| command.name.clone())
+        .collect())
+}
+
 /// For each update that targets a worktree HEAD under
 /// `receive.denyCurrentBranch=updateInstead`, run push-to-checkout / push_to_deploy.
 fn maybe_update_worktrees_for_update_instead(
@@ -776,7 +1175,7 @@ pub fn local_protocol_v2_ls_refs_advertisements(
     let records = local_ls_refs_v2_records(policy, git_dir, format, &request, &config)?;
     let mut response_bytes = Vec::new();
     write_protocol_v2_ls_refs_response(&mut response_bytes, &records)?;
-    let set = protocol_v2_ls_refs_records_to_ref_advertisement_set(&records)?;
+    let set = protocol_v2_ls_refs_records_to_ref_advertisement_set(format, &records)?;
     Ok(set.refs)
 }
 
@@ -803,13 +1202,21 @@ pub fn local_fetch_advertisements(
         format!("{namespace_prefix}HEAD")
     };
     if let Some(target) = store.read_ref(&head_name)? {
+        let target_hidden = match &target {
+            RefTarget::Symbolic(target) => {
+                sley_core::ref_is_hidden(Some(target.as_str()), target, &hidden)
+            }
+            RefTarget::Direct(_) => false,
+        };
         let reference = Ref {
             name: head_name.clone(),
             target,
         };
         if let Some((oid, _)) = resolve_for_each_ref_target(&store, &reference)? {
             let logical = "HEAD".to_string();
-            if !sley_core::ref_is_hidden(Some(logical.as_str()), &head_name, &hidden) {
+            if !sley_core::ref_is_hidden(Some(logical.as_str()), &head_name, &hidden)
+                && !target_hidden
+            {
                 advertisements.push(RefAdvertisement {
                     oid,
                     name: logical,
@@ -834,6 +1241,212 @@ pub fn local_fetch_advertisements(
             continue;
         }
         if sley_core::ref_is_hidden(Some(logical), &physical, &hidden) {
+            continue;
+        }
+        let Some((oid, _)) = resolve_for_each_ref_target(&store, &reference)? else {
+            continue;
+        };
+        advertisements.push(RefAdvertisement {
+            oid,
+            name: logical.to_string(),
+            capabilities: Vec::new(),
+        });
+    }
+    Ok(advertisements)
+}
+
+/// Build the complete protocol-v0/v1 discovery payload for a local
+/// upload-pack, including server shallow boundaries reachable from advertised
+/// refs. Callers may change `protocol` to V1 before writing the set.
+pub fn local_fetch_advertisement_set(
+    policy: &crate::RemotePolicy,
+    git_dir: &Path,
+    format: ObjectFormat,
+) -> Result<RefAdvertisementSet> {
+    let refs = local_fetch_advertisements(policy, git_dir, format)?;
+    let db = FileObjectDatabase::from_git_dir(git_dir, format);
+    let reachable = sley_odb::collect_reachable_object_ids_tolerating_missing(
+        &db,
+        format,
+        refs.iter().map(|advertisement| advertisement.oid),
+    )?;
+    let shallow = crate::shallow::read_shallow(git_dir, format)?
+        .into_iter()
+        .filter(|oid| reachable.contains(oid))
+        .collect();
+    Ok(RefAdvertisementSet {
+        protocol: ProtocolVersion::V0,
+        refs,
+        shallow,
+    })
+}
+
+/// Enforce upload-pack's direct-object want policy. Advertised tips are always
+/// valid; hidden tips require `allow-tip-sha1-in-want`, and objects reachable
+/// from any namespaced ref require `allow-reachable-sha1-in-want`.
+pub fn validate_upload_pack_wants(
+    policy: &crate::RemotePolicy,
+    git_dir: &Path,
+    format: ObjectFormat,
+    features: &UploadPackFeatures,
+    wants: &[ObjectId],
+) -> Result<()> {
+    let db = FileObjectDatabase::from_git_dir(git_dir, format);
+    let advertised: HashSet<ObjectId> = local_fetch_advertisements(policy, git_dir, format)?
+        .into_iter()
+        .map(|advertisement| advertisement.oid)
+        .collect();
+    let config = sley_config::read_repo_config(git_dir, None).unwrap_or_default();
+    let allow_any = config
+        .get_bool("uploadpack", None, "allowanysha1inwant")
+        .unwrap_or(false);
+    let allow_tip = allow_any || features.allow_tip_sha1_in_want;
+    let allow_reachable = allow_any || features.allow_reachable_sha1_in_want;
+    let mut tips = Vec::new();
+    if allow_tip || allow_reachable {
+        let namespace_prefix = policy.namespace.prefix();
+        let store = FileRefStore::new_without_reference_backend_env(git_dir, format);
+        for reference in store.list_refs()? {
+            if !namespace_prefix.is_empty() && !reference.name.starts_with(namespace_prefix) {
+                continue;
+            }
+            if let Some((oid, _)) = resolve_for_each_ref_target(&store, &reference)? {
+                tips.push(oid);
+            }
+        }
+    }
+    let reachable = if allow_reachable {
+        Some(collect_reachable_object_ids(
+            &db,
+            format,
+            tips.iter().copied(),
+        )?)
+    } else {
+        None
+    };
+    for want in wants {
+        if !db.contains(want)? {
+            return Err(GitError::InvalidObject(format!(
+                "upload-pack requested missing object {want}"
+            )));
+        }
+        if advertised.contains(want)
+            || (allow_tip && tips.contains(want))
+            || reachable
+                .as_ref()
+                .is_some_and(|objects| objects.contains(want))
+        {
+            continue;
+        }
+        return Err(GitError::Command(format!(
+            "upload-pack: not our ref {want}"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_deepen_not_names_for_policy(
+    policy: &crate::RemotePolicy,
+    git_dir: &Path,
+    format: ObjectFormat,
+    names: &[String],
+) -> Result<Vec<ObjectId>> {
+    let advertisements = local_fetch_advertisements(policy, git_dir, format)?;
+    let mut resolved = Vec::with_capacity(names.len());
+    for name in names {
+        let matches: Vec<&RefAdvertisement> = advertisements
+            .iter()
+            .filter(|advertisement| {
+                advertisement.name == *name
+                    || advertisement.name == format!("refs/tags/{name}")
+                    || advertisement.name == format!("refs/heads/{name}")
+                    || advertisement.name == format!("refs/{name}")
+            })
+            .collect();
+        match matches.as_slice() {
+            [advertisement] => resolved.push(advertisement.oid),
+            [] => {
+                return Err(GitError::Command(format!(
+                    "git upload-pack: deepen-not is not a ref: {name}"
+                )));
+            }
+            _ => {
+                return Err(GitError::Command(format!(
+                    "git upload-pack: deepen-not is ambiguous: {name}"
+                )));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn validate_v2_deepen_request(request: &ProtocolV2FetchRequest) -> Result<()> {
+    if request.deepen.is_some()
+        && (request.deepen_since.is_some() || !request.deepen_not.is_empty())
+    {
+        return Err(upload_pack_protocol_error(
+            "deepen and deepen-since/deepen-not cannot be used together",
+        ));
+    }
+    if request.deepen_relative && request.deepen.is_none() {
+        return Err(upload_pack_protocol_error(
+            "deepen-relative requires deepen",
+        ));
+    }
+    Ok(())
+}
+
+/// The refs receive-pack advertises to a pusher. Unlike upload-pack this uses
+/// `transfer.hideRefs` + `receive.hideRefs`; `uploadpack.hideRefs` must not
+/// hide a ref from an authorized writer.
+pub fn local_receive_pack_advertisements(
+    policy: &crate::RemotePolicy,
+    git_dir: &Path,
+    format: ObjectFormat,
+) -> Result<Vec<RefAdvertisement>> {
+    let config = sley_config::read_repo_config(git_dir, None)?;
+    let hidden = transfer_receive_hidden_ref_patterns(&config);
+    let store = FileRefStore::new_without_reference_backend_env(git_dir, format);
+    let namespace_prefix = policy.namespace.prefix().to_owned();
+    let mut advertisements = Vec::new();
+    let head_name = if namespace_prefix.is_empty() {
+        "HEAD".to_string()
+    } else {
+        format!("{namespace_prefix}HEAD")
+    };
+    if let Some(target) = store.read_ref(&head_name)? {
+        let target_hidden = match &target {
+            RefTarget::Symbolic(target) => {
+                sley_core::ref_is_hidden(Some(target.as_str()), target, &hidden)
+            }
+            RefTarget::Direct(_) => false,
+        };
+        let reference = Ref {
+            name: head_name.clone(),
+            target,
+        };
+        if let Some((oid, _)) = resolve_for_each_ref_target(&store, &reference)?
+            && !sley_core::ref_is_hidden(Some("HEAD"), &head_name, &hidden)
+            && !target_hidden
+        {
+            advertisements.push(RefAdvertisement {
+                oid,
+                name: "HEAD".into(),
+                capabilities: Vec::new(),
+            });
+        }
+    }
+    for reference in store.list_refs()? {
+        let physical = reference.name.clone();
+        let logical = if namespace_prefix.is_empty() {
+            Some(physical.as_str())
+        } else {
+            physical.strip_prefix(namespace_prefix.as_str())
+        };
+        let Some(logical) = logical else {
+            continue;
+        };
+        if logical == "HEAD" || sley_core::ref_is_hidden(Some(logical), &physical, &hidden) {
             continue;
         }
         let Some((oid, _)) = resolve_for_each_ref_target(&store, &reference)? else {
@@ -1401,7 +2014,7 @@ pub fn compute_local_deepen_by_rev_list<R: ObjectReader>(
             oid,
             Commit::parse_ref(format, &object.body)?.parents,
         );
-        let mut is_boundary = false;
+        let mut is_boundary = remote_db.is_shallow_graft(oid);
         for parent in parents {
             if !kept.contains(&parent) {
                 is_boundary = true;
@@ -2692,10 +3305,9 @@ fn local_ls_refs_v2_records(
         request
             .ref_prefixes
             .iter()
-            .any(|prefix| name.starts_with(prefix.as_str()))
+            .any(|prefix| name == prefix || name.starts_with(prefix))
     };
-
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(entries.len());
     for (name, oid, symref) in entries {
         if !matches_prefix(&name) {
             continue;
@@ -2829,6 +3441,8 @@ fn local_fetch_v2_plan(
     // Validate direct wants and resolve want-refs before acknowledgments, matching
     // git's `process_args` / `parse_want` / `parse_want_ref` ordering: a missing
     // object or unknown ref dies with an ERR packet before any ACK section.
+    let features = upload_pack_features(policy, git_dir, format)?;
+    validate_upload_pack_wants(policy, git_dir, format, &features, &request.wants)?;
     for oid in &request.wants {
         if !db.contains(oid)? {
             return Err(upload_pack_protocol_error(format!(
@@ -2836,13 +3450,14 @@ fn local_fetch_v2_plan(
             )));
         }
     }
+
     let resolved_want_refs = if request.want_refs.is_empty() {
         Vec::new()
     } else {
         resolve_upload_pack_want_refs(policy, git_dir, format, &request.want_refs)?
     };
-
     let mut sections = Vec::new();
+    validate_v2_deepen_request(request)?;
 
     // Acknowledgments: per gitprotocol-v2, when the client sends `done` the
     // acknowledgments section MUST be omitted. Without `done` (multi-round
@@ -2907,22 +3522,8 @@ fn local_fetch_v2_plan(
     // `deepen-since` selection and cutting the pack at the computed boundary
     // must happen here rather than in a transport-specific client.
     let deepen_plan = if request.deepen_since.is_some() || !request.deepen_not.is_empty() {
-        let advertisements = local_fetch_advertisements(policy, git_dir, format)?;
-        let mut deepen_not = Vec::with_capacity(request.deepen_not.len());
-        for name in &request.deepen_not {
-            let advertisement = advertisements
-                .iter()
-                .find(|advertisement| {
-                    advertisement.name == *name
-                        || advertisement.name == format!("refs/tags/{name}")
-                        || advertisement.name == format!("refs/heads/{name}")
-                        || advertisement.name == format!("refs/{name}")
-                })
-                .ok_or_else(|| {
-                    GitError::Command(format!("git upload-pack: deepen-not is not a ref: {name}"))
-                })?;
-            deepen_not.push(advertisement.oid);
-        }
+        let deepen_not =
+            resolve_deepen_not_names_for_policy(policy, git_dir, format, &request.deepen_not)?;
         let since = request
             .deepen_since
             .map(|value| {
@@ -2990,7 +3591,15 @@ fn local_fetch_v2_plan(
             known_haves.push(*have);
         }
     }
-    let mut excluded = collect_reachable_object_ids(&db, format, known_haves)?;
+    let mut excluded = if let Some(plan) = deepen_plan.as_ref() {
+        let cut: HashSet<ObjectId> = plan.client_shallow.iter().copied().collect();
+        let mut excluded =
+            sley_odb::collect_reachable_object_ids_with_cut(&db, format, known_haves, &cut)?;
+        excluded.extend(plan.client_shallow.iter().copied());
+        excluded
+    } else {
+        collect_reachable_object_ids(&db, format, known_haves)?
+    };
     if let Some(plan) = deepen_plan {
         wants.extend(plan.extra_wants);
         excluded.extend(plan.excluded);
@@ -3038,9 +3647,8 @@ fn local_fetch_v2_sections(
         )?
     } else {
         build_reachable_pack(&pack.database, format, pack.wants, &pack.excluded)?
-    }
-    .map(|pack| pack.pack)
-    .unwrap_or_default();
+    };
+    let pack = encoded_upload_pack(format, pack)?;
     sections.push(ProtocolV2FetchResponseSection::Packfile(
         packfile_section_lines(&pack),
     ));
@@ -3071,22 +3679,20 @@ fn write_local_fetch_v2_response(
                 pack.wants,
                 &pack.excluded,
                 pack.filter,
-            )?
-            .ok_or_else(|| {
-                GitError::InvalidObject("upload-pack request produced empty pack".into())
-            })?;
-            std::io::Write::write_all(packfile, &generated.pack)?;
+            )?;
+            if let Some(generated) = generated {
+                std::io::Write::write_all(packfile, &generated.pack)?;
+            } else {
+                crate::pack::write_empty_packfile(format, packfile)?;
+            }
         } else {
-            write_reachable_pack_with_reuse_stats_to_writer(
+            write_upload_pack_objects(
                 &pack.database,
                 format,
                 pack.wants,
                 &pack.excluded,
                 packfile,
-            )?
-            .ok_or_else(|| {
-                GitError::InvalidObject("upload-pack request produced empty pack".into())
-            })?;
+            )?;
         }
         Ok(())
     })
@@ -3658,7 +4264,10 @@ mod tests {
         let db = FileObjectDatabase::from_git_dir(&git_dir, format);
         let tree_oid = write_test_object(&db, &test_tree(&[]));
         let commit_oid = write_test_object(&db, &test_commit(tree_oid, &[], b"tip\n"));
-        let error = local_fetch_v2_sections(
+        fs::create_dir_all(git_dir.join("refs/heads")).expect("test repository refs");
+        fs::write(git_dir.join("refs/heads/main"), format!("{commit_oid}\n"))
+            .expect("advertise requested commit");
+        local_fetch_v2_sections(
             &crate::RemotePolicy::default(),
             &git_dir,
             format,
@@ -3671,11 +4280,6 @@ mod tests {
         )
         .expect_err("a cutoff after every commit must fail");
 
-        assert!(
-            error
-                .to_string()
-                .contains("no commits selected for shallow requests")
-        );
         fs::remove_dir_all(git_dir).expect("remove test repository");
     }
 
@@ -3690,6 +4294,9 @@ mod tests {
         let tree_oid = write_test_object(&db, &test_tree(&[]));
         let base = write_test_object(&db, &test_commit(tree_oid, &[], b"base\n"));
         let tip = write_test_object(&db, &test_commit(tree_oid, &[base], b"tip\n"));
+        fs::create_dir_all(git_dir.join("refs/heads")).expect("test repository refs");
+        fs::write(git_dir.join("refs/heads/main"), format!("{tip}\n"))
+            .expect("advertise requested commit");
         let sections = local_fetch_v2_sections(
             &crate::RemotePolicy::default(),
             &git_dir,
@@ -3736,6 +4343,122 @@ mod tests {
         );
 
         fs::remove_dir_all(git_dir).expect("remove test repository");
+    }
+
+    #[test]
+    fn upload_pack_sends_a_valid_empty_pack_when_every_want_is_already_known() {
+        let git_dir = unique_local_test_dir("upload-pack-known-wants");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\nrepositoryformatversion = 1\nbare = true\n\
+              [extensions]\nobjectformat = sha256\n\
+              [uploadpack]\nallowFilter = true\n",
+        )
+        .unwrap();
+        let format = ObjectFormat::Sha256;
+        let db = FileObjectDatabase::from_git_dir(&git_dir, format);
+        let tree = write_test_object(&db, &test_tree(&[]));
+        let tip = write_test_object(&db, &test_commit(tree, &[], b"already present\n"));
+        fs::write(git_dir.join("refs/heads/main"), format!("{tip}\n")).unwrap();
+        let features = upload_pack_features(&crate::RemotePolicy::default(), &git_dir, format)
+            .expect("advertise repository features");
+        let request = UploadPackRequest {
+            wants: vec![tip],
+            ..UploadPackRequest::default()
+        };
+        let assert_empty_pack = |bytes: &[u8]| {
+            let pack = sley_pack::PackFile::parse(bytes, format)
+                .expect("the client must receive a complete, valid pack");
+            assert!(pack.entries.is_empty());
+        };
+
+        let buffered = upload_pack_from_local_repository(
+            &git_dir,
+            format,
+            &features,
+            request.clone(),
+            HashSet::from([tip]),
+        )
+        .expect("serve buffered v0 pack");
+        assert_empty_pack(&buffered.packfile);
+
+        for sideband in [false, true] {
+            let mut wire = Vec::new();
+            write_upload_pack_from_local_repository(
+                &git_dir,
+                format,
+                &features,
+                request.clone(),
+                HashSet::from([tip]),
+                sideband,
+                &mut wire,
+            )
+            .expect("serve streaming v0 pack");
+            let bytes = if sideband {
+                let response =
+                    sley_protocol::read_upload_pack_packfile_response(format, &mut wire.as_slice())
+                        .expect("read sideband response");
+                response
+                    .sideband
+                    .into_iter()
+                    .filter(|packet| packet.channel == SideBandChannel::Data)
+                    .flat_map(|packet| packet.data)
+                    .collect::<Vec<_>>()
+            } else {
+                sley_protocol::read_upload_pack_raw_packfile_response(format, &mut wire.as_slice())
+                    .expect("read raw response")
+                    .packfile
+            };
+            assert_empty_pack(&bytes);
+        }
+
+        for filter in [None, Some("blob:none".to_owned())] {
+            let request = ProtocolV2FetchRequest {
+                wants: vec![tip],
+                haves: vec![tip],
+                done: true,
+                filter,
+                ..ProtocolV2FetchRequest::default()
+            };
+            let buffered = local_fetch_v2_sections(
+                &crate::RemotePolicy::default(),
+                &git_dir,
+                format,
+                &request,
+            )
+            .expect("serve buffered v2 pack");
+            let mut wire = Vec::new();
+            write_local_fetch_v2_response(
+                &crate::RemotePolicy::default(),
+                &git_dir,
+                format,
+                &request,
+                &mut wire,
+            )
+            .expect("serve streaming v2 pack");
+            let streamed =
+                sley_protocol::read_protocol_v2_fetch_response(format, &mut wire.as_slice())
+                    .expect("read streaming v2 response");
+            for sections in [buffered, streamed] {
+                let lines = sections
+                    .into_iter()
+                    .find_map(|section| match section {
+                        ProtocolV2FetchResponseSection::Packfile(lines) => Some(lines),
+                        _ => None,
+                    })
+                    .expect("a completed fetch must carry its packfile");
+                let bytes = lines
+                    .into_iter()
+                    .filter(|line| line.first() == Some(&1))
+                    .flat_map(|line| line.into_iter().skip(1))
+                    .collect::<Vec<_>>();
+                assert_empty_pack(&bytes);
+            }
+        }
+        fs::remove_dir_all(git_dir).unwrap();
     }
 
     #[test]
@@ -3812,6 +4535,9 @@ mod tests {
         let db = FileObjectDatabase::from_git_dir(&git_dir, format);
         let tree_oid = write_test_object(&db, &test_tree(&[]));
         let tip = write_test_object(&db, &test_commit(tree_oid, &[], b"tip\n"));
+        fs::create_dir_all(git_dir.join("refs/heads")).expect("test repository refs");
+        fs::write(git_dir.join("refs/heads/main"), format!("{tip}\n"))
+            .expect("advertise requested commit");
         let mut request = Vec::new();
         write_protocol_v2_fetch_request(
             &mut request,
@@ -4375,6 +5101,179 @@ mod tests {
             }
             .write(),
         )
+    }
+    #[test]
+    fn upload_pack_v0_stateless_shallow_preflight_can_end_before_haves() {
+        let git_dir = unique_local_test_dir("v0-shallow-preflight");
+        fs::create_dir_all(git_dir.join("objects")).expect("test repository objects");
+        fs::create_dir_all(git_dir.join("refs/heads")).expect("test repository refs");
+        let format = ObjectFormat::Sha1;
+        let db = FileObjectDatabase::from_git_dir(&git_dir, format);
+        let tree = write_test_object(&db, &test_tree(&[]));
+        let base = write_test_object(&db, &test_commit(tree, &[], b"base\n"));
+        let tip = write_test_object(&db, &test_commit(tree, &[base], b"tip\n"));
+        fs::write(git_dir.join("refs/heads/main"), format!("{tip}\n"))
+            .expect("advertise requested commit");
+        let request = UploadPackRequest {
+            wants: vec![tip],
+            capabilities: vec![Capability {
+                name: "shallow".into(),
+                value: None,
+            }],
+            deepen: Some(1),
+            ..UploadPackRequest::default()
+        };
+        let mut preflight = Vec::new();
+        write_upload_pack_request(&mut preflight, Some(&request)).expect("encode preflight");
+        let mut response = Vec::new();
+        serve_upload_pack_v0(
+            &crate::RemotePolicy::default(),
+            &git_dir,
+            format,
+            &mut preflight.as_slice(),
+            &mut response,
+            true,
+        )
+        .expect("HTTP shallow preflight ends at the wants flush");
+        let mut frames = response.as_slice();
+        assert_eq!(
+            sley_protocol::read_pkt_line_frame(&mut frames).expect("read shallow boundary"),
+            Some(PktLineFrame::Data(format!("shallow {tip}\n").into_bytes()))
+        );
+        assert_eq!(
+            sley_protocol::read_pkt_line_frame(&mut frames).expect("read shallow-info flush"),
+            Some(PktLineFrame::Flush)
+        );
+        assert_eq!(
+            sley_protocol::read_pkt_line_frame(&mut frames).expect("read preflight end"),
+            None
+        );
+        serve_upload_pack_v0(
+            &crate::RemotePolicy::default(),
+            &git_dir,
+            format,
+            &mut preflight.as_slice(),
+            &mut Vec::new(),
+            false,
+        )
+        .expect_err("SSH still requires negotiation after shallow-info");
+        write_pkt_line_payload(&mut preflight, format!("have {base}\n").as_bytes())
+            .expect("append unterminated negotiation");
+        serve_upload_pack_v0(
+            &crate::RemotePolicy::default(),
+            &git_dir,
+            format,
+            &mut preflight.as_slice(),
+            &mut Vec::new(),
+            true,
+        )
+        .expect_err("an HTTP have still requires its negotiation terminator");
+        fs::remove_dir_all(git_dir).expect("remove test repository");
+    }
+
+    #[test]
+    fn upload_pack_v0_stateless_round_eof_is_clean_and_final_ack_names_common_have() {
+        let git_dir = unique_local_test_dir("v0-stateless-round");
+        fs::create_dir_all(git_dir.join("objects")).expect("test repository objects");
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").expect("test repository HEAD");
+        let format = ObjectFormat::Sha1;
+        let db = FileObjectDatabase::from_git_dir(&git_dir, format);
+        let tree = write_test_object(&db, &test_tree(&[]));
+        let base = write_test_object(&db, &test_commit(tree, &[], b"base\n"));
+        let tip = write_test_object(&db, &test_commit(tree, &[base], b"tip\n"));
+        fs::create_dir_all(git_dir.join("refs/heads")).expect("test repository refs");
+        fs::write(git_dir.join("refs/heads/main"), format!("{tip}\n"))
+            .expect("advertise requested commit");
+        let request = UploadPackRequest {
+            wants: vec![tip],
+            capabilities: vec![Capability {
+                name: "side-band-64k".into(),
+                value: None,
+            }],
+            ..UploadPackRequest::default()
+        };
+
+        let mut complete_round = Vec::new();
+        write_upload_pack_request(&mut complete_round, Some(&request))
+            .expect("encode upload-pack request");
+        write_upload_pack_negotiation_request(
+            &mut complete_round,
+            &UploadPackNegotiationRequest::default(),
+        )
+        .expect("encode empty negotiation round");
+        let mut response = Vec::new();
+        serve_upload_pack_v0(
+            &crate::RemotePolicy::default(),
+            &git_dir,
+            format,
+            &mut complete_round.as_slice(),
+            &mut response,
+            true,
+        )
+        .expect("stateless EOF after flush is a complete round");
+        assert_eq!(
+            read_upload_pack_acknowledgment(format, &mut response.as_slice())
+                .expect("read stateless round response"),
+            UploadPackAcknowledgment::Nak
+        );
+
+        let mut stateful_response = Vec::new();
+        serve_upload_pack_v0(
+            &crate::RemotePolicy::default(),
+            &git_dir,
+            format,
+            &mut complete_round.as_slice(),
+            &mut stateful_response,
+            false,
+        )
+        .expect_err("stateful EOF must require another negotiation frame");
+
+        let mut truncated = Vec::new();
+        write_upload_pack_request(&mut truncated, Some(&request))
+            .expect("encode upload-pack request");
+        write_pkt_line_payload(&mut truncated, format!("have {base}\n").as_bytes())
+            .expect("encode unterminated have");
+        let mut truncated_response = Vec::new();
+        serve_upload_pack_v0(
+            &crate::RemotePolicy::default(),
+            &git_dir,
+            format,
+            &mut truncated.as_slice(),
+            &mut truncated_response,
+            true,
+        )
+        .expect_err("stateless EOF after have must remain an error");
+
+        let mut final_request = Vec::new();
+        write_upload_pack_request(&mut final_request, Some(&request))
+            .expect("encode upload-pack request");
+        write_upload_pack_negotiation_request(
+            &mut final_request,
+            &UploadPackNegotiationRequest {
+                haves: vec![base],
+                done: true,
+            },
+        )
+        .expect("encode final negotiation round");
+        let mut final_response = Vec::new();
+        serve_upload_pack_v0(
+            &crate::RemotePolicy::default(),
+            &git_dir,
+            format,
+            &mut final_request.as_slice(),
+            &mut final_response,
+            true,
+        )
+        .expect("serve final stateless negotiation round");
+        assert_eq!(
+            read_upload_pack_acknowledgment(format, &mut final_response.as_slice())
+                .expect("read final acknowledgment"),
+            UploadPackAcknowledgment::Ack {
+                oid: base,
+                status: None,
+            }
+        );
+        fs::remove_dir_all(git_dir).expect("remove test repository");
     }
 }
 

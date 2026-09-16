@@ -139,10 +139,6 @@ impl Repository {
     }
 
     /// [`Self::fetch`] with cooperative cancellation of pack receive/index.
-    ///
-    /// Pass `CancelFlag::new(&atomic)` (or any `DynCancelFlag`) so a UI stop or
-    /// SIGINT handler can trip [`sley_core::GitError::Cancelled`] mid-transfer without
-    /// corrupting the object database.
     pub fn fetch_with_cancel(
         &self,
         remote: impl Into<String>,
@@ -152,19 +148,20 @@ impl Repository {
         progress: &mut dyn ProgressSink,
         cancel: sley_core::DynCancelFlag<'_>,
     ) -> Result<FetchOutcome> {
-        self.fetch_with_http_client_and_cancel(
+        self.fetch_with_clients_and_cancel(
             remote,
             refspecs,
             options,
             credentials,
             progress,
             None,
+            None,
             cancel,
         )
     }
 
-    /// Like [`Repository::fetch`], with a caller-provided smart-HTTP client.
-    pub fn fetch_with_http_client(
+    /// Fetch with caller-provided HTTP and SSH transports.
+    pub fn fetch_with_clients(
         &self,
         remote: impl Into<String>,
         refspecs: &[String],
@@ -172,21 +169,23 @@ impl Repository {
         credentials: &mut dyn CredentialProvider,
         progress: &mut dyn ProgressSink,
         http_client: Option<&dyn HttpClient>,
+        ssh_transport: Option<&dyn SshTransport>,
     ) -> Result<FetchOutcome> {
-        self.fetch_with_http_client_and_cancel(
+        self.fetch_with_clients_and_cancel(
             remote,
             refspecs,
             options,
             credentials,
             progress,
             http_client,
+            ssh_transport,
             sley_core::CancelFlag::never(),
         )
     }
 
-    /// Like [`Repository::fetch_with_http_client`], with cooperative cancellation.
+    /// [`Self::fetch_with_clients`] with cooperative cancellation.
     #[allow(clippy::too_many_arguments)]
-    pub fn fetch_with_http_client_and_cancel(
+    pub fn fetch_with_clients_and_cancel(
         &self,
         remote: impl Into<String>,
         refspecs: &[String],
@@ -194,11 +193,12 @@ impl Repository {
         credentials: &mut dyn CredentialProvider,
         progress: &mut dyn ProgressSink,
         http_client: Option<&dyn HttpClient>,
+        ssh_transport: Option<&dyn SshTransport>,
         cancel: sley_core::DynCancelFlag<'_>,
     ) -> Result<FetchOutcome> {
         let ctx = self.remote(remote)?;
         let source = ctx.fetch_source(self)?;
-        let outcome = fetch_with_http_client(
+        let outcome = fetch_with_clients(
             FetchRequest {
                 git_dir: self.git_dir(),
                 format: self.object_format(),
@@ -213,6 +213,7 @@ impl Repository {
                 credentials,
                 progress,
                 ref_hook: None,
+                ssh_transport,
                 cancel,
             },
             http_client,

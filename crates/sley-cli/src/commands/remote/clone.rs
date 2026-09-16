@@ -1305,6 +1305,7 @@ pub(crate) fn cmd_clone(cli_session: &crate::session::CliSession, args: &[String
             },
             credentials: &mut credentials,
             progress: &mut progress_sink,
+            ssh_transport: None,
             cancel: crate::interrupt_cancel::dyn_cancel_flag(&interrupt),
         },
     )?;
@@ -1570,6 +1571,7 @@ fn clone_remote_helper_repository(
         refspecs.push("+refs/tags/*:refs/tags/*".to_string());
     }
     let fetch_options = FetchOptions {
+        include_remote_head: false,
         policy: options.cli_session.remote_policy.clone(),
         quiet: true,
         progress: None,
@@ -1793,6 +1795,7 @@ fn clone_bundle_repository(
         ],
         &bundle,
         FetchOptions {
+            include_remote_head: false,
             policy: options.remote_policy.clone(),
             quiet: true,
             progress: None,
@@ -2317,6 +2320,7 @@ fn clone_network_repository(
                 },
                 credentials: &mut credentials,
                 progress: &mut progress,
+                ssh_transport: None,
                 cancel: crate::interrupt_cancel::dyn_cancel_flag(&interrupt),
             },
         );
@@ -2451,6 +2455,7 @@ fn clone_bare_network_repository(
         &source,
         &refspecs,
         FetchOptions {
+            include_remote_head: false,
             policy: options.context.remote_policy.clone(),
             quiet: true,
             progress: None,
@@ -2943,6 +2948,7 @@ fn clone_bare_or_mirror_local_repository(
         options.origin,
         &refspecs,
         FetchOptions {
+            include_remote_head: false,
             policy: options.cli_session.remote_policy.clone(),
             quiet: true,
             progress: None,

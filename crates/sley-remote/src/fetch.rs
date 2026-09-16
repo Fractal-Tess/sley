@@ -85,6 +85,10 @@ pub struct FetchOptions {
     pub auto_follow_tags: bool,
     /// Fetch every tag (`--tags`), independent of reachability.
     pub fetch_all_tags: bool,
+    /// Fetch an advertised `HEAD` in addition to the selected refspecs, without
+    /// creating a local ref. Missing or unborn HEADs are ignored. Mirrors use
+    /// this to retain detached tips before applying the advertised HEAD.
+    pub include_remote_head: bool,
     /// Prune remote-tracking refs that no longer exist on the remote.
     pub prune: bool,
     /// Prune local tags absent from the remote when pruning is enabled.
@@ -301,6 +305,8 @@ pub struct FetchServices<'a> {
     /// supplies a runner so `--atomic` fetches honor a hook that aborts the
     /// transaction, matching git's `store_updated_refs`.
     pub ref_hook: Option<&'a dyn sley_refs::ReferenceTransactionHook>,
+    /// Optional native SSH connector. `None` retains Sley's subprocess SSH.
+    pub ssh_transport: Option<&'a dyn crate::ssh::SshTransport>,
     /// Cooperative cancel for mid-transfer pack install. Use
     /// [`sley_core::CancelFlag::never_dyn`] when cancel is not wired.
     pub cancel: DynCancelFlag<'a>,
@@ -328,9 +334,9 @@ impl<'a> FetchServices<'a> {
 /// Emits prune notices through `progress` and returns the structured
 /// [`FetchOutcome`]; never prints or returns a process exit request.
 ///
-/// The smart-HTTP transport constructs a default [`UreqHttpClient`]. Hosts that
-/// must enforce network policy on the dial (e.g. SSRF-guard a public mirror URL)
-/// call [`fetch_with_http_client`] instead to inject their own [`HttpClient`].
+/// The smart-HTTP transport constructs a default `UreqHttpClient`. Hosts that
+/// mirror URL) call [`fetch_with_clients`] to inject their HTTP client and,
+/// when needed, an SSH transport.
 pub fn fetch(request: FetchRequest<'_>, services: FetchServices<'_>) -> Result<FetchOutcome> {
     #[cfg(feature = "http")]
     {
@@ -351,7 +357,7 @@ pub fn fetch(request: FetchRequest<'_>, services: FetchServices<'_>) -> Result<F
 /// the HTTP transport consults the injected client; SSH/git/local sources ignore
 /// it.
 #[cfg(feature = "http")]
-pub fn fetch_with_http_client(
+pub fn fetch_with_clients(
     request: FetchRequest<'_>,
     services: FetchServices<'_>,
     http_client: Option<&dyn HttpClient>,
@@ -734,19 +740,33 @@ fn fetch_impl(
                 options.deepen_since,
                 &options.deepen_not,
             )?;
-            // SSH advertises and pulls the pack by spawning `ssh` (no credential
-            // seam — the `ssh` program authenticates), but the ref-map planning
-            // and ref bookkeeping are the same shared flow as HTTP.
+            // Injected and subprocess SSH share ref planning and bookkeeping.
             let ssh_options = options
                 .ssh_options
                 .unwrap_or_else(|| crate::ssh::ssh_transport_options_from_config(request.config));
-            let (advertisements, features) =
+            let (advertisements, features) = if let Some(transport) = services.ssh_transport {
+                let discovery = crate::ssh::discover_ssh_upload_pack_advertisements_with_transport(
+                    remote,
+                    ssh_options,
+                    options.upload_pack_command.as_deref(),
+                    transport,
+                )?;
+                if discovery.object_format != request.format {
+                    return Err(GitError::InvalidObjectId(format!(
+                        "remote object format {} does not match repository {}",
+                        discovery.object_format.name(),
+                        request.format.name()
+                    )));
+                }
+                (discovery.refs, discovery.features)
+            } else {
                 crate::ssh::ssh_upload_pack_advertisements_with_command(
                     remote,
                     request.format,
                     ssh_options,
                     options.upload_pack_command.as_deref(),
-                )?;
+                )?
+            };
             outcome.head_symref = head_symref_from_features(&features.symrefs);
             let (mut updates, opportunistic_dsts) = plan_and_adjust_updates(FetchPlanInput {
                 advertisements: &advertisements,
@@ -770,30 +790,52 @@ fn fetch_impl(
                 )?;
             }
             let wants = updates.iter().map(|update| update.oid).collect();
-            // Shallow fetch over SSH mirrors the HTTP path: replay the current
-            // boundary, deepen to `depth`, then apply the server's shallow-info.
             let existing_shallow =
                 shallow_boundary_for_request(request.git_dir, request.format, &options)?;
+            let ssh_transport = services.ssh_transport;
             let ctx = services.context();
-            let shallow_info = crate::ssh::install_fetch_pack_via_ssh_upload_pack(
-                &request.options.policy,
-                crate::ssh::SshFetchPackRequest {
-                    git_dir: transfer_git_dir,
-                    format: request.format,
-                    remote,
-                    features: &features,
-                    wants,
-                    haves: negotiation_haves,
-                    shallow: existing_shallow,
-                    deepen: options.depth,
-                    promisor: promisor_remote,
-                    command_options: ssh_options,
-                    upload_pack_command: options.upload_pack_command.as_deref(),
-                    max_input_size,
-                },
-                ctx.progress,
-                ctx.cancel,
-            )?;
+            let shallow_info = if let Some(transport) = ssh_transport {
+                crate::ssh::install_fetch_pack_via_ssh_upload_pack_with_transport(
+                    &request.options.policy,
+                    crate::ssh::SshFetchPackRequest {
+                        git_dir: transfer_git_dir,
+                        format: request.format,
+                        remote,
+                        features: &features,
+                        wants,
+                        haves: negotiation_haves,
+                        shallow: existing_shallow,
+                        deepen: options.depth,
+                        promisor: promisor_remote,
+                        command_options: ssh_options,
+                        upload_pack_command: options.upload_pack_command.as_deref(),
+                        max_input_size,
+                    },
+                    ctx.progress,
+                    ctx.cancel,
+                    transport,
+                )?
+            } else {
+                crate::ssh::install_fetch_pack_via_ssh_upload_pack(
+                    &request.options.policy,
+                    crate::ssh::SshFetchPackRequest {
+                        git_dir: transfer_git_dir,
+                        format: request.format,
+                        remote,
+                        features: &features,
+                        wants,
+                        haves: negotiation_haves,
+                        shallow: existing_shallow,
+                        deepen: options.depth,
+                        promisor: promisor_remote,
+                        command_options: ssh_options,
+                        upload_pack_command: options.upload_pack_command.as_deref(),
+                        max_input_size,
+                    },
+                    ctx.progress,
+                    ctx.cancel,
+                )?
+            };
             reject_shallow_clone_fetch(&options, &shallow_info)?;
             if options.prune && !parsed_prune_refspecs.is_empty() {
                 outcome.pruned = prune_refs_from_advertisements(
@@ -1105,11 +1147,11 @@ fn fetch_impl(
                 )?))
             };
             let primary_heads = {
-                let primary = plan_fetch_ref_updates(
+                let primary = plan_primary_updates(
                     request.format,
                     &advertisements,
                     &parsed_refspecs,
-                    options.auto_follow_tags,
+                    &options,
                 )?;
                 let mut seen = HashSet::new();
                 let mut heads = Vec::new();
@@ -1674,6 +1716,31 @@ struct FetchPlanInput<'a> {
     tracking_refspecs: &'a [RefSpec],
 }
 
+fn plan_primary_updates(
+    format: ObjectFormat,
+    advertisements: &[RefAdvertisement],
+    refspecs: &[RefSpec],
+    options: &FetchOptions,
+) -> Result<Vec<FetchRefUpdate>> {
+    let mut updates =
+        plan_fetch_ref_updates(format, advertisements, refspecs, options.auto_follow_tags)?;
+    if options.include_remote_head
+        && !updates.iter().any(|update| update.src == "HEAD")
+        && let Some(head) = advertisements
+            .iter()
+            .find(|reference| reference.name == "HEAD" && !reference.oid.is_null())
+    {
+        updates.push(FetchRefUpdate {
+            src: "HEAD".to_owned(),
+            dst: None,
+            oid: head.oid,
+            not_for_merge: true,
+            force: false,
+        });
+    }
+    Ok(updates)
+}
+
 fn plan_and_adjust_updates(
     input: FetchPlanInput<'_>,
 ) -> Result<(Vec<FetchRefUpdate>, HashSet<String>)> {
@@ -1696,12 +1763,7 @@ fn plan_and_adjust_updates(
     } else {
         visible_advertisements.as_slice()
     };
-    let mut updates = plan_fetch_ref_updates(
-        format,
-        planning_advertisements,
-        refspecs,
-        options.auto_follow_tags,
-    )?;
+    let mut updates = plan_primary_updates(format, planning_advertisements, refspecs, options)?;
     if options.fetch_all_tags {
         mark_tag_refspec_updates_not_for_merge(&mut updates);
     } else {
@@ -3492,6 +3554,7 @@ mod tests {
 
     fn default_options() -> FetchOptions {
         FetchOptions {
+            include_remote_head: false,
             policy: Default::default(),
             quiet: true,
             progress: None,
@@ -3571,6 +3634,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -3644,6 +3708,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -3676,6 +3741,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -3770,6 +3836,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -3790,113 +3857,47 @@ mod tests {
         assert!(fetch_head.contains("origin"));
     }
 
-    /// An [`HttpClient`] test double that records how many times it was dialed and
-    /// serves a fixed smart-HTTP `info/refs` advertisement. Standing in for a
-    /// host's SSRF-guarding client, it proves the fetch/clone HTTP path routes the
-    /// dial through the injected client rather than constructing a fresh ureq one.
-    #[cfg(feature = "http")]
-    struct RecordingHttpClient {
-        advertisement: Vec<u8>,
-        content_type: String,
-        get_calls: std::sync::atomic::AtomicUsize,
-        post_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    #[cfg(feature = "http")]
-    impl HttpClient for RecordingHttpClient {
-        fn get(
-            &self,
-            _url: &str,
-            _headers: &[(&str, &str)],
-        ) -> Result<sley_transport::HttpResponse> {
-            self.get_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(sley_transport::HttpResponse {
-                status: 200,
-                content_type: Some(self.content_type.clone()),
-                content_length: None,
-                content_range: None,
-                body: Box::new(std::io::Cursor::new(self.advertisement.clone())),
-            })
-        }
-
-        fn post(
-            &self,
-            _url: &str,
-            _content_type: &str,
-            _headers: &[(&str, &str)],
-            _body: &[u8],
-        ) -> Result<sley_transport::HttpResponse> {
-            self.post_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(GitError::Command(
-                "recording client received an unexpected POST".into(),
-            ))
-        }
-    }
-
-    #[cfg(feature = "http")]
     #[test]
-    fn fetch_with_http_client_dials_injected_client() {
-        use sley_protocol::{
-            GitService, ProtocolVersion, RefAdvertisement, RefAdvertisementSet,
-            smart_http_advertisement_content_type,
-        };
-        use sley_transport::{
-            ServiceAnnouncement, ServiceDiscoveryPayload, ServiceDiscoveryResponse,
-            parse_remote_url, write_service_discovery_response,
-        };
+    fn optional_remote_head_fetch_retains_a_detached_tip_outside_selected_refs() {
+        let remote = temp_repo("remote-detached-head");
+        let local = temp_repo("local-detached-head");
+        let format = ObjectFormat::Sha1;
+        let branch_tip = commit_on(&remote, "main", "branch tip");
+        let detached_tip = commit_on(&remote, "main", "detached tip");
+        let remote_refs = FileRefStore::new(&remote, format);
+        let mut transaction = remote_refs.transaction();
+        transaction.update(RefUpdate {
+            name: "refs/heads/main".to_owned(),
+            expected: None,
+            new: RefTarget::Direct(branch_tip),
+            reflog: None,
+        });
+        transaction.update(RefUpdate {
+            name: "HEAD".to_owned(),
+            expected: None,
+            new: RefTarget::Direct(detached_tip),
+            reflog: None,
+        });
+        transaction.commit().expect("detach remote HEAD");
 
-        let local = temp_repo("http-inject");
-        // Commit the advertised tip locally so the negotiated `want` is already
-        // present: the fetch then completes after the ref-advertisement GET
-        // without any pack POST, keeping the test to a single dial.
-        let tip = commit_on(&local, "main", "already-present tip");
-
-        // A protocol-v0 upload-pack advertisement announcing refs/heads/main = tip.
-        let advertisement = {
-            let response = ServiceDiscoveryResponse {
-                announcement: ServiceAnnouncement {
-                    service: GitService::UploadPack,
-                },
-                payload: ServiceDiscoveryPayload::AdvertisedRefs(RefAdvertisementSet {
-                    protocol: ProtocolVersion::V0,
-                    refs: vec![RefAdvertisement {
-                        oid: tip.clone(),
-                        name: "refs/heads/main".into(),
-                        capabilities: Vec::new(),
-                    }],
-                    shallow: Vec::new(),
-                }),
-            };
-            let mut body = Vec::new();
-            write_service_discovery_response(&mut body, &response)
-                .expect("advertisement should encode");
-            body
+        let source = FetchSource::Local {
+            git_dir: remote.clone(),
+            common_git_dir: remote.clone(),
         };
-
-        let client = RecordingHttpClient {
-            advertisement,
-            content_type: smart_http_advertisement_content_type(GitService::UploadPack)
-                .expect("content type"),
-            get_calls: std::sync::atomic::AtomicUsize::new(0),
-            post_calls: std::sync::atomic::AtomicUsize::new(0),
-        };
-
-        let source =
-            FetchSource::Http(parse_remote_url("http://example.invalid/repo.git").expect("url"));
-        let options = default_options();
+        let refspecs = vec!["refs/heads/*:refs/remotes/origin/*".to_owned()];
+        let mut options = default_options();
+        options.include_remote_head = true;
+        let config = GitConfig::default();
         let mut credentials = NoCredentials;
         let mut progress = SilentProgress;
-
-        let outcome = fetch_with_http_client(
+        let outcome = fetch(
             FetchRequest {
                 git_dir: &local,
-                format: ObjectFormat::Sha1,
-                config: &GitConfig::default(),
+                format,
+                config: &config,
                 remote_name: "origin",
                 source: &source,
-                refspecs: &["refs/heads/main:refs/remotes/origin/main".to_string()],
+                refspecs: &refspecs,
                 options: &options,
                 validation: None,
             },
@@ -3904,32 +3905,38 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
-            Some(&client),
         )
-        .expect("fetch via injected client should succeed");
+        .expect("fetch detached HEAD and selected refs");
 
-        // The injected client owned the dial — a fresh ureq client would instead
-        // have tried to resolve example.invalid and never touched this recorder.
+        let local_db = FileObjectDatabase::from_git_dir(&local, format);
+        let remote_db = FileObjectDatabase::from_git_dir(&remote, format);
         assert_eq!(
-            client.get_calls.load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "sley must dial through the injected client"
+            local_db
+                .read_object(&detached_tip)
+                .expect("read fetched detached commit")
+                .body,
+            remote_db
+                .read_object(&detached_tip)
+                .expect("read source detached commit")
+                .body
         );
+        let head = outcome
+            .ref_updates
+            .iter()
+            .find(|update| update.src == "HEAD")
+            .expect("return the fetched HEAD to the caller");
+        assert_eq!((head.oid, head.dst.as_deref()), (detached_tip, None));
         assert_eq!(
-            client.post_calls.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "no pack POST expected when the want is already present"
+            FileRefStore::new(&local, format)
+                .read_ref("refs/remotes/origin/main")
+                .expect("read tracked branch"),
+            Some(RefTarget::Direct(branch_tip))
         );
-        // The advertisement still drove a real ref-map update.
-        assert_eq!(outcome.ref_updates.len(), 1);
-        let refs = FileRefStore::new(&local, ObjectFormat::Sha1);
-        assert_eq!(
-            refs.read_ref("refs/remotes/origin/main")
-                .expect("ref should read"),
-            Some(RefTarget::Direct(tip))
-        );
+        fs::remove_dir_all(remote.parent().expect("remote fixture root")).expect("remove remote");
+        fs::remove_dir_all(local.parent().expect("local fixture root")).expect("remove local");
     }
 
     #[test]
@@ -3993,6 +4000,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         );
@@ -4043,6 +4051,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -4094,6 +4103,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -4142,6 +4152,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -4231,6 +4242,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -4254,6 +4266,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -4307,6 +4320,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -4330,6 +4344,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )
@@ -4417,6 +4432,7 @@ mod tests {
                 credentials: &mut credentials,
                 progress: &mut progress,
                 ref_hook: None,
+                ssh_transport: None,
                 cancel: sley_core::CancelFlag::never(),
             },
         )

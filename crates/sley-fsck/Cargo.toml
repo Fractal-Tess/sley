@@ -13,6 +13,10 @@ sley-config.workspace = true
 sley-object.workspace = true
 sley-odb.workspace = true
 sley-submodule.workspace = true
+sley-formats.workspace = true
+sley-pack.workspace = true
+sley-index.workspace = true
+sley-refs.workspace = true
 
 [lints]
 workspace = true

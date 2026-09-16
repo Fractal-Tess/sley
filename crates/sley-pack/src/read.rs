@@ -1006,6 +1006,20 @@ pub(crate) fn apply_pack_delta_exact(
     result: &mut Vec<u8>,
     cancel: CancelFlag<'_>,
 ) -> Result<()> {
+    apply_pack_delta_exact_with_poll(base, delta, plan, result, cancel, || Ok(()))
+}
+
+pub(crate) fn apply_pack_delta_exact_with_poll<F>(
+    base: &[u8],
+    delta: &[u8],
+    plan: PackDeltaPlan,
+    result: &mut Vec<u8>,
+    cancel: CancelFlag<'_>,
+    mut poll: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
     if !result.is_empty() || u64::try_from(result.capacity()).unwrap_or(u64::MAX) < plan.result_size
     {
         return Err(GitError::InvalidObject(
@@ -1013,6 +1027,7 @@ pub(crate) fn apply_pack_delta_exact(
         ));
     }
     walk_pack_delta(base, delta, plan, cancel, |slice| {
+        poll()?;
         let end = result
             .len()
             .checked_add(slice.len())
@@ -1026,6 +1041,7 @@ pub(crate) fn apply_pack_delta_exact(
         Ok(())
     })?;
     cancel.check()?;
+    poll()?;
     if result.len() as u64 != plan.result_size {
         return Err(GitError::InvalidObject(format!(
             "delta result size mismatch: expected {}, got {}",

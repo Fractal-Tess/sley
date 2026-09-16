@@ -39,6 +39,7 @@ pub(crate) fn cmd_fetch(cli_session: &crate::session::CliSession, args: &[String
     let mut source = None::<String>;
     let mut refspecs = Vec::new();
     let mut options = FetchOptions {
+        include_remote_head: false,
         policy: cli_session.remote_policy.clone(),
         quiet: false,
         progress: None,
@@ -2453,6 +2454,7 @@ pub(super) fn run_fetch(
             credentials: &mut credentials,
             progress: &mut progress,
             ref_hook: Some(&ref_hook),
+            ssh_transport: None,
             cancel: crate::interrupt_cancel::dyn_cancel_flag(&interrupt),
         },
     )?;

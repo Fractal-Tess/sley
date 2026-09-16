@@ -360,10 +360,12 @@ pub fn parse_receive_pack_request(
                 }
 
                 let (command, capabilities) = match payload.iter().position(|byte| *byte == 0) {
-                    Some(nul) if !saw_command => (
-                        &payload[..nul],
-                        Some(parse_capabilities(&payload[nul + 1..])?),
-                    ),
+                    Some(nul) if !saw_command => {
+                        let capabilities = &payload[nul + 1..];
+                        // Git send-pack separates NUL from its capability list with a space.
+                        let capabilities = capabilities.strip_prefix(b" ").unwrap_or(capabilities);
+                        (&payload[..nul], Some(parse_capabilities(capabilities)?))
+                    }
                     Some(_) => {
                         return Err(GitError::InvalidFormat(
                             "receive-pack capabilities must appear on the first command".into(),

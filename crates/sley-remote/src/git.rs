@@ -25,9 +25,9 @@ use sley_odb::FileObjectDatabase;
 use sley_protocol::{
     GitService, ProtocolV2CommandOptions, ProtocolV2FetchRequest, ProtocolV2FetchShallowInfo,
     ProtocolV2LsRefsRequest, ProtocolVersion, ReceivePackCommand, ReceivePackFeatures,
-    RefAdvertisement, TransportHandshake, TransportLimits, UploadPackFeatures,
-    UploadPackNegotiationRequest, UploadPackRequest, parse_protocol_v2_fetch_features,
-    parse_receive_pack_features, parse_refspec, parse_upload_pack_features, plan_push_commands,
+    RefAdvertisement, TransportLimits, UploadPackFeatures, UploadPackNegotiationRequest,
+    UploadPackRequest, parse_protocol_v2_fetch_features, parse_receive_pack_features,
+    parse_refspec, parse_upload_pack_features, plan_push_commands,
     protocol_v2_ls_refs_records_to_ref_advertisement_set, protocol_v2_object_format,
     read_protocol_v2_advertisement, read_protocol_v2_ls_refs_response, read_ref_advertisement_set,
     read_to_end_bounded, write_protocol_v2_command_request, write_protocol_v2_fetch_request,
@@ -37,6 +37,7 @@ use sley_refs::FileRefStore;
 use sley_transport::{RemoteTransport, RemoteUrl, ServiceRequest, write_service_request};
 
 use crate::git_proxy::GitConnection;
+use crate::protocol::upload_pack_features_from_v2;
 use crate::{ProgressSink, PushOutcome, PushRequest};
 
 const GIT_DAEMON_PORT: u16 = 9418;
@@ -604,34 +605,14 @@ fn git_protocol_v2_ls_refs_on_stream(
         peel: true,
         symrefs: true,
         unborn: true,
-        ref_prefixes: vec!["HEAD".into(), "refs/heads/".into(), "refs/tags/".into()],
+        ref_prefixes: vec!["HEAD".into(), "refs/".into()],
     }
     .to_command_request()?;
     request.capabilities = git_protocol_v2_command_options(format);
     write_protocol_v2_command_request(stream, &request)?;
     stream.flush()?;
     let records = read_protocol_v2_ls_refs_response(format, stream)?;
-    protocol_v2_ls_refs_records_to_ref_advertisement_set(&records)
-}
-
-fn upload_pack_features_from_v2(
-    handshake: &TransportHandshake,
-    refs: &[RefAdvertisement],
-) -> Result<UploadPackFeatures> {
-    let v2 = parse_protocol_v2_fetch_features(&handshake.capabilities)?.unwrap_or_default();
-    let mut features = UploadPackFeatures {
-        object_format: Some(protocol_v2_object_format(&handshake.capabilities)?),
-        shallow: v2.shallow,
-        deepen_since: v2.shallow,
-        deepen_not: v2.shallow,
-        filter: v2.filter,
-        ..UploadPackFeatures::default()
-    };
-    if let Some(first) = refs.first() {
-        let bridged = parse_upload_pack_features(&first.capabilities)?;
-        features.symrefs = bridged.symrefs;
-    }
-    Ok(features)
+    protocol_v2_ls_refs_records_to_ref_advertisement_set(format, &records)
 }
 
 fn git_protocol_v2_fetch_into_repository(

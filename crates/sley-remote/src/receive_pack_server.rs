@@ -15,7 +15,10 @@ use sley_protocol::{
 };
 use sley_refs::{FileRefStore, RefTarget};
 
-use crate::local::{apply_receive_pack_ref_transaction, receive_pack_features};
+use crate::local::{
+    apply_receive_pack_ref_transaction, apply_receive_pack_ref_transaction_atomic,
+    receive_pack_features_with_config,
+};
 use crate::proc_receive::{
     ProcReceiveHookInput, ReceivePackCommandState, apply_proc_receive_hook_failure,
     mark_proc_receive_commands, parse_proc_receive_refs, run_proc_receive_hook,
@@ -67,7 +70,7 @@ pub fn serve_receive_pack(
     let remote_stderr = request.options.remote_stderr.unwrap_or(&mut discard_stderr);
 
     validate_receive_pack_push_request_features(
-        &receive_pack_features(request.format),
+        &receive_pack_features_with_config(request.format, request.config),
         &ReceivePackPushRequest {
             commands: request.header.commands.clone(),
             push_options: request.header.push_options.clone(),
@@ -129,6 +132,30 @@ pub fn serve_receive_pack(
         }
     }
 
+    // Match git-receive-pack's configured deletion policy before any hooks or
+    // ref transaction can observe a prohibited command.
+    let deny_deletes = request
+        .config
+        .get_bool("receive", None, "denydeletes")
+        .unwrap_or(false);
+    let deny_delete_current = request
+        .config
+        .get_bool("receive", None, "denydeletecurrent")
+        .unwrap_or(false);
+    for state in &mut command_states {
+        if state.error_string.is_some() || !state.command.new_id.is_null() {
+            continue;
+        }
+        if deny_deletes {
+            state.error_string = Some("deletion prohibited".into());
+        } else if deny_delete_current
+            && state.command.name.starts_with("refs/heads/")
+            && branch_checked_out_anywhere(request.git_dir, request.format, &state.command.name)
+        {
+            state.error_string = Some("deletion of the current branch prohibited".into());
+        }
+    }
+
     let proc_patterns = parse_proc_receive_refs(request.config);
     let run_proc_receive = mark_proc_receive_commands(&proc_patterns, &mut command_states);
 
@@ -175,6 +202,42 @@ pub fn serve_receive_pack(
                     if state.error_string.is_none() {
                         state.error_string = Some(message.clone());
                     }
+                }
+            }
+        }
+    }
+
+    if request
+        .config
+        .get_bool("receive", None, "denynonfastforwards")
+        .unwrap_or(false)
+    {
+        let ancestry_db = quarantine
+            .as_ref()
+            .map(sley_odb::IncomingPackQuarantine::database)
+            .unwrap_or_else(|| FileObjectDatabase::from_git_dir(request.git_dir, request.format));
+        for state in &mut command_states {
+            if state.error_string.is_some()
+                || state.command.new_id.is_null()
+                || state.command.old_id.is_null()
+                || !state.command.name.starts_with("refs/heads/")
+            {
+                continue;
+            }
+            match crate::push::is_fast_forward(
+                request.git_dir,
+                &ancestry_db,
+                request.format,
+                &state.command.old_id,
+                &state.command.new_id,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    state.error_string = Some("non-fast-forward update prohibited".into());
+                }
+                Err(error) => {
+                    state.error_string =
+                        Some(format!("cannot verify fast-forward update: {error}"));
                 }
             }
         }
@@ -242,6 +305,22 @@ pub fn serve_receive_pack(
         apply_proc_receive_hook_failure(&mut command_states, use_atomic, output.hook_failed);
     }
 
+    // Atomic pushes are all-or-nothing even when rejection came from ref
+    // visibility, receive policy, or a hook. Keep consuming/validating the
+    // incoming pack above, then quarantine every otherwise-successful command
+    // before promotion or ref application.
+    if use_atomic
+        && command_states
+            .iter()
+            .any(|state| state.error_string.is_some())
+    {
+        for state in &mut command_states {
+            if state.error_string.is_none() {
+                state.error_string = Some("atomic push failure".into());
+            }
+        }
+    }
+
     let accepts_incoming_objects = command_states
         .iter()
         .any(|state| state.error_string.is_none() && !state.command.new_id.is_null());
@@ -266,6 +345,7 @@ pub fn serve_receive_pack(
             request.git_dir,
             request.format,
             &command_states,
+            use_atomic,
         )
     {
         let message = err.to_string();
@@ -530,9 +610,9 @@ fn branch_checked_out_anywhere(git_dir: &Path, format: ObjectFormat, logical_ref
 }
 
 fn needs_pack_data(states: &[ReceivePackCommandState]) -> bool {
-    states
-        .iter()
-        .any(|state| state.error_string.is_none() && !state.command.new_id.is_null())
+    // Even rejected commands carry a packfile on the wire. Consume it so a
+    // client cannot remain blocked while the server builds its status report.
+    states.iter().any(|state| !state.command.new_id.is_null())
 }
 
 fn install_pack_from_reader(
@@ -591,6 +671,7 @@ fn apply_command_updates(
     git_dir: &Path,
     format: ObjectFormat,
     states: &[ReceivePackCommandState],
+    atomic: bool,
 ) -> Result<()> {
     // Expand logical client-side names into the active namespace before writing
     // (git's receive-pack `namespaced_name = namespace + name`).
@@ -642,14 +723,25 @@ fn apply_command_updates(
         .filter(|c| !c.new_id.is_null())
         .cloned()
         .collect();
-    apply_receive_pack_ref_transaction(
-        original_cwd,
-        git_dir,
-        format,
-        &store,
-        &updates,
-        &applicable,
-    )?;
+    if atomic {
+        apply_receive_pack_ref_transaction_atomic(
+            original_cwd,
+            git_dir,
+            format,
+            &store,
+            &updates,
+            &applicable,
+        )?;
+    } else {
+        apply_receive_pack_ref_transaction(
+            original_cwd,
+            git_dir,
+            format,
+            &store,
+            &updates,
+            &applicable,
+        )?;
+    }
     Ok(())
 }
 

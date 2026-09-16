@@ -32,17 +32,17 @@ use sley_odb::{FileObjectDatabase, ObjectReader, RawPackInstallOptions};
 use sley_protocol::{
     GitService, ProtocolV2CommandOptions, ProtocolV2CommandRequest, ProtocolV2FetchAcknowledgment,
     ProtocolV2FetchPackfileUri, ProtocolV2FetchRequest, ProtocolV2FetchResponseSection,
-    ProtocolV2FetchShallowInfo, ProtocolV2FetchWantedRef, ProtocolV2LsRefsRequest, ProtocolVersion,
-    RefAdvertisement, RefAdvertisementSet, TransportHandshake, UploadPackFeatures,
-    UploadPackNegotiationRequest, UploadPackRequest, encode_protocol_v2_command_options,
-    parse_protocol_v2_fetch_features, parse_upload_pack_features, protocol_v2_object_format,
+    ProtocolV2FetchShallowInfo, ProtocolV2FetchWantedRef, ProtocolVersion, RefAdvertisement,
+    RefAdvertisementSet, TransportHandshake, UploadPackFeatures, UploadPackNegotiationRequest,
+    UploadPackRequest, encode_protocol_v2_command_options, parse_protocol_v2_fetch_features,
+    parse_upload_pack_features, protocol_v2_object_format,
     read_protocol_v2_fetch_negotiation_response, read_protocol_v2_fetch_response,
     read_protocol_v2_fetch_response_header, read_protocol_v2_fetch_sideband_all_response,
     read_protocol_v2_ls_refs_response_as_ref_advertisement_set,
     smart_http_advertisement_content_type, smart_http_rpc_request_content_type,
     trace_protocol_v2_advertisement_read, validate_protocol_v2_fetch_command_request,
-    validate_protocol_v2_ls_refs_command_request, write_protocol_v2_command_request,
-    write_upload_pack_negotiation_request, write_upload_pack_request,
+    write_protocol_v2_command_request, write_upload_pack_negotiation_request,
+    write_upload_pack_request,
 };
 use sley_transport::{
     GitProtocolHeader, HttpClient, HttpResponse, RemoteTransport, RemoteUrl,
@@ -54,6 +54,7 @@ use sley_transport::{
 use sley_protocol::{TransportLimits, read_to_end_bounded};
 
 use crate::credentials::{credential_request_for_url, http_url_credential};
+use crate::protocol::{protocol_v2_ls_refs_command_request, upload_pack_features_from_v2};
 use crate::{CredentialProvider, ProgressSink, transport_limits_from_config};
 
 #[cfg(feature = "fetch-profile")]
@@ -314,45 +315,6 @@ pub fn http_advertised_refs_with_limits(
     }
 }
 
-fn protocol_v2_ls_refs_command_request(
-    format: ObjectFormat,
-    handshake: &TransportHandshake,
-) -> Result<ProtocolV2CommandRequest> {
-    let ls_refs = ProtocolV2LsRefsRequest {
-        peel: true,
-        symrefs: true,
-        unborn: false,
-        ref_prefixes: vec!["HEAD".into(), "refs/heads/".into(), "refs/tags/".into()],
-    };
-    let mut command = ls_refs.to_command_request()?;
-    let mut options = ProtocolV2CommandOptions::default();
-    if handshake
-        .capabilities
-        .iter()
-        .any(|capability| capability.name == "agent")
-    {
-        options.agent = Some(format!("git/{UPSTREAM_GIT_COMPAT_VERSION}"));
-    }
-    if handshake
-        .capabilities
-        .iter()
-        .any(|capability| capability.name == "object-format")
-    {
-        let advertised_format = protocol_v2_object_format(&handshake.capabilities)?;
-        if advertised_format != format {
-            return Err(GitError::InvalidObjectId(format!(
-                "remote repository uses {}, local repository uses {}",
-                advertised_format.name(),
-                format.name()
-            )));
-        }
-        options.object_format = Some(format);
-    }
-    command.capabilities = encode_protocol_v2_command_options(&options)?;
-    validate_protocol_v2_ls_refs_command_request(handshake, &command)?;
-    Ok(command)
-}
-
 fn protocol_v2_fetch_command_request(
     format: ObjectFormat,
     handshake: &TransportHandshake,
@@ -452,6 +414,7 @@ fn build_http_upload_pack_request(
         ),
         shallow,
         deepen,
+        deepen_relative: false,
         deepen_since: deepen_since_u64(deepen_since),
         deepen_not,
         filter: filter.and_then(crate::local::upload_pack_filter_protocol_spec),
@@ -718,20 +681,7 @@ pub fn http_upload_pack_features(
     handshake: Option<&TransportHandshake>,
 ) -> Result<UploadPackFeatures> {
     if let Some(handshake) = handshake {
-        let v2 = parse_protocol_v2_fetch_features(&handshake.capabilities)?.unwrap_or_default();
-        let mut features = UploadPackFeatures {
-            object_format: Some(protocol_v2_object_format(&handshake.capabilities)?),
-            shallow: v2.shallow,
-            deepen_since: v2.shallow,
-            deepen_not: v2.shallow,
-            filter: v2.filter,
-            ..UploadPackFeatures::default()
-        };
-        if let Some(first) = advertisements.first() {
-            let bridged = parse_upload_pack_features(&first.capabilities)?;
-            features.symrefs = bridged.symrefs;
-        }
-        return Ok(features);
+        return upload_pack_features_from_v2(handshake, advertisements);
     }
     Ok(advertisements
         .first()
@@ -1623,8 +1573,8 @@ mod tests {
         ProtocolV2FetchResponseSection, ProtocolV2FetchShallowInfo, ProtocolV2LsRefsRecord,
         ProtocolVersion, RefAdvertisement, StreamingSidebandReader,
         read_protocol_v2_command_request, read_protocol_v2_fetch_response,
-        write_protocol_v2_fetch_response, write_protocol_v2_fetch_sideband_all_response,
-        write_protocol_v2_ls_refs_response,
+        validate_protocol_v2_ls_refs_command_request, write_protocol_v2_fetch_response,
+        write_protocol_v2_fetch_sideband_all_response, write_protocol_v2_ls_refs_response,
     };
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -1782,85 +1732,6 @@ mod tests {
         assert_eq!(set.refs[0].oid.format(), ObjectFormat::Sha256);
     }
 
-    /// An [`HttpClient`] double that records POST dials and returns a canned
-    /// upload-pack RPC result. Proves the smart-HTTP pack-fetch POST is driven by
-    /// the injected client, not a crate-constructed ureq one.
-    struct PostRecorder {
-        result_content_type: String,
-        post_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl HttpClient for PostRecorder {
-        fn get(&self, _url: &str, _headers: &[(&str, &str)]) -> Result<HttpResponse> {
-            Err(GitError::Command(
-                "recording client received an unexpected GET".into(),
-            ))
-        }
-
-        fn post(
-            &self,
-            _url: &str,
-            _content_type: &str,
-            _headers: &[(&str, &str)],
-            _body: &[u8],
-        ) -> Result<HttpResponse> {
-            self.post_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(HttpResponse {
-                status: 200,
-                content_type: Some(self.result_content_type.clone()),
-                content_length: None,
-                content_range: None,
-                body: Box::new(std::io::Cursor::new(Vec::new())),
-            })
-        }
-    }
-
-    #[test]
-    fn http_upload_pack_post_uses_injected_client() {
-        let recorder = PostRecorder {
-            result_content_type: sley_protocol::smart_http_rpc_result_content_type(
-                GitService::UploadPack,
-            )
-            .expect("content type"),
-            post_calls: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let remote = parse_remote_url("http://example.invalid/repo.git").expect("url");
-        let want = ObjectId::from_hex(
-            ObjectFormat::Sha1,
-            "1111111111111111111111111111111111111111",
-        )
-        .expect("oid");
-        let request = UploadPackRequest {
-            wants: vec![want],
-            capabilities: Vec::new(),
-            shallow: Vec::new(),
-            deepen: None,
-            deepen_since: None,
-            deepen_not: Vec::new(),
-            filter: None,
-        };
-        let mut credentials = crate::NoCredentials;
-        let response = http_upload_pack_post(
-            &recorder,
-            &remote,
-            &request,
-            Vec::new(),
-            &mut credentials,
-            None,
-            1 << 20,
-        )
-        .expect("post via injected client should succeed");
-        assert_eq!(response.status, 200);
-        assert_eq!(
-            recorder
-                .post_calls
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "the injected client must own the pack-fetch POST dial"
-        );
-    }
-
     fn sample_v2_handshake() -> TransportHandshake {
         TransportHandshake {
             protocol: ProtocolVersion::V2,
@@ -1882,33 +1753,21 @@ mod tests {
     }
 
     #[test]
-    fn protocol_v2_ls_refs_command_request_includes_agent_and_object_format() {
-        let handshake = sample_v2_handshake();
+    fn discovery_requests_custom_refs_and_advertised_unborn_heads() {
+        let mut handshake = sample_v2_handshake();
+        handshake.capabilities[0].value = Some("unborn".to_owned());
         let command = protocol_v2_ls_refs_command_request(ObjectFormat::Sha1, &handshake)
-            .expect("test operation should succeed");
-        assert_eq!(command.command, "ls-refs");
-        assert_eq!(
-            command.capabilities,
-            vec![
-                Capability {
-                    name: "agent".into(),
-                    value: Some(format!("git/{UPSTREAM_GIT_COMPAT_VERSION}")),
-                },
-                Capability {
-                    name: "object-format".into(),
-                    value: Some("sha1".into()),
-                },
-            ]
-        );
-        assert_eq!(
-            ProtocolV2LsRefsRequest::from_command_request(&command)
-                .expect("test operation should succeed"),
-            ProtocolV2LsRefsRequest {
-                peel: true,
-                symrefs: true,
-                unborn: false,
-                ref_prefixes: vec!["HEAD".into(), "refs/heads/".into(), "refs/tags/".into(),],
-            }
+            .expect("build discovery request");
+        let request = validate_protocol_v2_ls_refs_command_request(&handshake, &command)
+            .expect("request uses supported features");
+        assert!(request.unborn);
+        assert!(
+            request.ref_prefixes.is_empty()
+                || request
+                    .ref_prefixes
+                    .iter()
+                    .any(|prefix| "refs/".starts_with(prefix)),
+            "discovery must include custom namespaces, not just branches and tags"
         );
     }
 

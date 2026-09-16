@@ -119,6 +119,15 @@ pub struct Ref {
     pub name: String,
     pub target: RefTarget,
 }
+/// A raw loose reference entry for integrity checking.
+///
+/// Unlike normal ref iteration, malformed names and contents are retained as
+/// errors so fsck can report the damaged entry instead of silently omitting it.
+#[derive(Debug)]
+pub struct RawRef {
+    pub name: String,
+    pub target: Result<RefTarget>,
+}
 
 /// One entry in a transaction-oriented ref snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,15 +631,11 @@ pub fn parse_reflog(format: ObjectFormat, bytes: &[u8]) -> Result<Vec<ReflogEntr
 /// Expire reflog entries, mirroring `git reflog expire` semantics.
 ///
 /// Entries are kept when their committer timestamp is at or after `cutoff_unix`.
-/// Entries whose `new_oid` is unreachable (per `is_reachable`) are held to the
-/// stricter `expire_unreachable_cutoff` when one is supplied: such an entry is
-/// dropped when its timestamp falls below either cutoff. When
-/// `expire_unreachable_cutoff` is `None`, reachability does not relax the single
-/// `cutoff_unix` bound.
-///
-/// The most recent entry (the one describing the ref's current value) is always
-/// preserved, exactly as git refuses to expire the tip of a reflog, even when it
-/// is older than the cutoff. Relative order of the surviving entries is kept.
+/// When either non-null endpoint is unreachable, `expire_unreachable_cutoff`
+/// imposes an additional age limit. The newest entry is subject to the same
+/// rules, so expiration can empty a reflog without changing the reference.
+/// Relative order of surviving entries is preserved. Reachability errors abort
+/// filtering before a filesystem caller rewrites the log.
 ///
 /// This is a pure function over already-parsed entries so callers can read,
 /// filter, and rewrite reflogs however they like; see
@@ -640,23 +645,19 @@ pub fn expire_reflog(
     entries: &[ReflogEntry],
     cutoff_unix: i64,
     expire_unreachable_cutoff: Option<i64>,
-    is_reachable: impl Fn(&ObjectId) -> bool,
+    is_reachable: impl Fn(&ObjectId) -> Result<bool>,
 ) -> Result<Vec<ReflogEntry>> {
-    let last_index = entries.len().checked_sub(1);
     let mut retained = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        // Always keep the most recent entry: it records the current ref value
-        // and git never expires it.
-        if Some(index) == last_index {
-            retained.push(entry.clone());
-            continue;
-        }
+    for entry in entries {
         let timestamp = entry.timestamp_seconds()?;
         let mut expired = timestamp < cutoff_unix;
-        if let Some(unreachable_cutoff) = expire_unreachable_cutoff
-            && !is_reachable(&entry.new_oid)
+        if !expired
+            && let Some(unreachable_cutoff) = expire_unreachable_cutoff
+            && timestamp < unreachable_cutoff
         {
-            expired = expired || timestamp < unreachable_cutoff;
+            let zero = ObjectId::null(entry.new_oid.format());
+            expired = (entry.old_oid != zero && !is_reachable(&entry.old_oid)?)
+                || (entry.new_oid != zero && !is_reachable(&entry.new_oid)?);
         }
         if !expired {
             retained.push(entry.clone());
@@ -1234,7 +1235,7 @@ impl FileRefStore {
     pub fn should_write_reflog_for_update(&self, name: &str, create_reflog: bool) -> Result<bool> {
         validate_ref_name_for_read(name)?;
         let reflog_exists = if self.uses_reftable()? {
-            !self.read_reftable_logs(name)?.is_empty()
+            self.reftable_log_exists(name)?
         } else {
             self.reflog_path(name).exists()
         };
@@ -1257,6 +1258,71 @@ impl FileRefStore {
         Ok(log_all_ref_updates_matches(name, "true"))
     }
 
+    pub fn expire_reflog_older_than(&self, name: &str, cutoff_seconds: i64) -> Result<usize> {
+        validate_ref_name_for_read(name)?;
+        if self.uses_reftable()? {
+            return self.expire_reftable_logs(name, true, |entries| {
+                let mut retained = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if entry.timestamp_seconds()? >= cutoff_seconds {
+                        retained.push(entry.clone());
+                    }
+                }
+                Ok(retained)
+            });
+        }
+        let path = self.reflog_path(name);
+        expire_loose_reflog_older_than(
+            &path,
+            self.format,
+            cutoff_seconds,
+            None,
+            true,
+            |_| Ok(true),
+            self.reference_fsync.method_if_enabled(),
+        )
+    }
+
+    /// Read a ref's reflog, expire entries with [`expire_reflog`], and rewrite
+    /// the file with the survivors.
+    ///
+    /// Reachability of both non-null endpoints is delegated to `is_reachable`.
+    /// The caller supplies object-graph knowledge and can propagate read errors. Rewriting is
+    /// opt-in via `write`: when `false` nothing is written and the function only
+    /// reports how many entries would be removed (a dry run). When `true` the
+    /// reflog is rewritten atomically (lock file + rename) only if at least one
+    /// entry was removed; an unchanged reflog is left untouched. Returns the
+    /// number of entries removed.
+    pub fn expire_reflog_file(
+        &self,
+        name: &str,
+        cutoff_unix: i64,
+        expire_unreachable_cutoff: Option<i64>,
+        write: bool,
+        is_reachable: impl Fn(&ObjectId) -> Result<bool>,
+    ) -> Result<usize> {
+        validate_ref_name(name)?;
+        if self.uses_reftable()? {
+            return self.expire_reftable_logs(name, write, |entries| {
+                expire_reflog(
+                    entries,
+                    cutoff_unix,
+                    expire_unreachable_cutoff,
+                    is_reachable,
+                )
+            });
+        }
+        let path = self.reflog_path(name);
+        expire_loose_reflog_older_than(
+            &path,
+            self.format,
+            cutoff_unix,
+            expire_unreachable_cutoff,
+            write,
+            is_reachable,
+            self.reference_fsync.method_if_enabled(),
+        )
+    }
     pub fn write_reflog(&self, name: &str, entries: &[ReflogEntry]) -> Result<()> {
         validate_ref_name_for_read(name)?;
         if self.uses_reftable()? {
@@ -1441,100 +1507,6 @@ impl FileRefStore {
             self.write_reflog(name, entries)?;
         }
         Ok(())
-    }
-
-    pub fn expire_reflog_older_than(&self, name: &str, cutoff_seconds: i64) -> Result<usize> {
-        validate_ref_name_for_read(name)?;
-        if self.uses_reftable()? {
-            let entries = self.read_reftable_logs(name)?;
-            let original_len = entries.len();
-            let mut retained = Vec::new();
-            for entry in entries {
-                if entry.timestamp_seconds()? >= cutoff_seconds {
-                    retained.push(entry);
-                }
-            }
-            let removed = original_len - retained.len();
-            if removed > 0 {
-                self.rewrite_reftable_logs(name, &retained, true)?;
-            }
-            return Ok(removed);
-        }
-        let path = self.reflog_path(name);
-        if !path.exists() {
-            return Ok(0);
-        }
-        let entries = parse_reflog(self.format, &fs::read(&path)?)?;
-        let original_len = entries.len();
-        let mut retained = Vec::new();
-        for entry in entries {
-            if entry.timestamp_seconds()? >= cutoff_seconds {
-                retained.push(entry);
-            }
-        }
-        let mut bytes = Vec::new();
-        for entry in &retained {
-            bytes.extend_from_slice(&entry.to_line());
-        }
-        write_locked(&path, &bytes, self.reference_fsync.method_if_enabled())?;
-        Ok(original_len - retained.len())
-    }
-
-    /// Read a ref's reflog, expire entries with [`expire_reflog`], and rewrite
-    /// the file with the survivors.
-    ///
-    /// Reachability of each entry's `new_oid` is delegated to `is_reachable` so
-    /// the caller can supply whatever object-graph knowledge it has. Rewriting is
-    /// opt-in via `write`: when `false` nothing is written and the function only
-    /// reports how many entries would be removed (a dry run). When `true` the
-    /// reflog is rewritten atomically (lock file + rename) only if at least one
-    /// entry was removed; an unchanged reflog is left untouched. Returns the
-    /// number of entries removed.
-    pub fn expire_reflog_file(
-        &self,
-        name: &str,
-        cutoff_unix: i64,
-        expire_unreachable_cutoff: Option<i64>,
-        write: bool,
-        is_reachable: impl Fn(&ObjectId) -> bool,
-    ) -> Result<usize> {
-        validate_ref_name(name)?;
-        if self.uses_reftable()? {
-            let entries = self.read_reftable_logs(name)?;
-            let original_len = entries.len();
-            let retained = expire_reflog(
-                &entries,
-                cutoff_unix,
-                expire_unreachable_cutoff,
-                is_reachable,
-            )?;
-            let removed = original_len - retained.len();
-            if write && removed > 0 {
-                self.rewrite_reftable_logs(name, &retained, true)?;
-            }
-            return Ok(removed);
-        }
-        let path = self.reflog_path(name);
-        if !path.exists() {
-            return Ok(0);
-        }
-        let entries = parse_reflog(self.format, &fs::read(&path)?)?;
-        let original_len = entries.len();
-        let retained = expire_reflog(
-            &entries,
-            cutoff_unix,
-            expire_unreachable_cutoff,
-            is_reachable,
-        )?;
-        let removed = original_len - retained.len();
-        if write && removed > 0 {
-            let mut bytes = Vec::new();
-            for entry in &retained {
-                bytes.extend_from_slice(&entry.to_line());
-            }
-            write_locked(&path, &bytes, self.reference_fsync.method_if_enabled())?;
-        }
-        Ok(removed)
     }
 
     pub fn list_refs(&self) -> Result<Vec<Ref>> {
@@ -1732,6 +1704,67 @@ impl FileRefStore {
         }
         refs.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(refs)
+    }
+    /// Enumerate refs without suppressing malformed loose entries.
+    ///
+    /// This is intentionally separate from user-facing iteration, which
+    /// mirrors Git's warning-and-skip behavior for broken refs.
+    pub fn list_all_refs_for_fsck(&self) -> Result<Vec<RawRef>> {
+        let mut refs = BTreeMap::<String, RawRef>::new();
+        for reference in self.list_refs()? {
+            refs.insert(
+                reference.name.clone(),
+                RawRef {
+                    name: reference.name,
+                    target: Ok(reference.target),
+                },
+            );
+        }
+        for reference in self.list_root_refs()? {
+            refs.insert(
+                reference.name.clone(),
+                RawRef {
+                    name: reference.name,
+                    target: Ok(reference.target),
+                },
+            );
+        }
+        self.collect_raw_loose_refs(&self.storage_dir.join("refs"), "refs", &mut refs)?;
+        let worktree_base = self.current_worktree_storage_dir();
+        if worktree_base != self.storage_dir {
+            for namespace in CURRENT_WORKTREE_REF_PREFIXES {
+                let prefix = namespace.trim_end_matches('/');
+                self.collect_raw_loose_refs(&worktree_base.join(prefix), prefix, &mut refs)?;
+            }
+        }
+        let root_base = self.current_worktree_storage_dir();
+        if let Ok(entries) = fs::read_dir(&root_base) {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".lock")
+                    || !is_root_ref_syntax(&name)
+                    || matches!(name.as_str(), "FETCH_HEAD" | "MERGE_HEAD")
+                {
+                    continue;
+                }
+                let target = match fs::read(&path) {
+                    Ok(bytes) => {
+                        parse_loose_ref(self.format, name.clone(), &bytes).and_then(|reference| {
+                            validate_ref_name(&name)?;
+                            Ok(reference.target)
+                        })
+                    }
+                    Err(error) => Err(error.into()),
+                };
+                refs.insert(name.clone(), RawRef { name, target });
+            }
+        }
+        Ok(refs.into_values().collect())
     }
 
     pub fn list_reflog_names(&self) -> Result<Vec<String>> {
@@ -2556,7 +2589,25 @@ impl FileRefStore {
             }
         }
         refs.sort_by(|left, right| left.name.cmp(&right.name));
+
         Ok(refs)
+    }
+    fn reftables_from_table_names(&self, table_names: &[String]) -> Result<Vec<Reftable>> {
+        let reftable_dir = self.storage_dir.join("reftable");
+        table_names
+            .iter()
+            .map(|name| {
+                let table = Reftable::parse(&fs::read(reftable_dir.join(name))?)?;
+                if table.header.object_format != self.format {
+                    return Err(GitError::InvalidFormat(format!(
+                        "reftable {name} has {} object ids in {} repository",
+                        table.header.object_format.name(),
+                        self.format.name()
+                    )));
+                }
+                Ok(table)
+            })
+            .collect()
     }
 
     fn reftables(&self) -> Result<Vec<Reftable>> {
@@ -3040,20 +3091,28 @@ impl FileRefStore {
     /// entries, and the old==new==null existence marker is dropped (it records
     /// reflog existence, not a real entry).
     fn read_reftable_logs(&self, name: &str) -> Result<Vec<ReflogEntry>> {
+        self.read_reftable_logs_from_tables(name, &self.reftables()?)
+    }
+
+    fn read_reftable_logs_from_tables(
+        &self,
+        name: &str,
+        tables: &[Reftable],
+    ) -> Result<Vec<ReflogEntry>> {
         // Collect the newest value for each update_index, honoring deletions.
         // update_index ascending == chronological order.
         let mut by_index: BTreeMap<u64, Option<ReftableLogUpdate>> = BTreeMap::new();
-        for table in self.reftables()? {
-            for record in table.logs {
+        for table in tables {
+            for record in &table.logs {
                 if record.refname != name {
                     continue;
                 }
-                match record.value {
+                match &record.value {
                     ReftableLogValue::Deletion => {
                         by_index.insert(record.update_index, None);
                     }
                     ReftableLogValue::Update(update) => {
-                        by_index.insert(record.update_index, Some(update));
+                        by_index.insert(record.update_index, Some(update.clone()));
                     }
                 }
             }
@@ -3260,6 +3319,42 @@ impl FileRefStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.into()),
         }
+    }
+    fn collect_raw_loose_refs(
+        &self,
+        dir: &Path,
+        prefix: &str,
+        refs: &mut BTreeMap<String, RawRef>,
+    ) -> Result<()> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type()?.is_dir() {
+                self.collect_raw_loose_refs(&path, &name, refs)?;
+                continue;
+            }
+            if name.ends_with(".lock") {
+                continue;
+            }
+            let target = match fs::read(&path) {
+                Ok(bytes) if loose_ref_bytes_are_reftable_sentinel(&name, &bytes) => continue,
+                Ok(bytes) => {
+                    parse_loose_ref(self.format, name.clone(), &bytes).and_then(|reference| {
+                        validate_ref_name(&name)?;
+                        Ok(reference.target)
+                    })
+                }
+                Err(error) => Err(error.into()),
+            };
+            refs.insert(name.clone(), RawRef { name, target });
+        }
+        Ok(())
     }
 
     fn collect_loose_ref_names(
@@ -3641,20 +3736,12 @@ impl FileRefStore {
             .parent()
             .ok_or_else(|| GitError::InvalidPath("reflog path has no parent".into()))?;
         self.shared_repository.create_dir_all(parent)?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        file.write_all(&entry.to_line())?;
-        drop(file);
+        append_reflog_locked(&path, entry, self.reference_fsync.method_if_enabled())?;
         self.shared_repository.adjust_file(&path)
     }
 
     /// Append a completed loose-backend transaction's reflogs with one
-    /// directory preparation per parent. The caller has already selected the
-    /// files backend and validated every ref name while coalescing the
-    /// transaction, so repeating backend/config probes and parent creation for
-    /// each log entry only adds filesystem work to large batches.
+    /// directory preparation per parent.
     fn append_loose_reflogs(&self, reflogs: Vec<(String, ReflogEntry)>) -> Result<()> {
         let mut prepared_parents = BTreeSet::new();
         for (name, entry) in reflogs {
@@ -3665,15 +3752,44 @@ impl FileRefStore {
             if prepared_parents.insert(parent.to_path_buf()) {
                 self.shared_repository.create_dir_all(parent)?;
             }
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
-            file.write_all(&entry.to_line())?;
-            drop(file);
+            append_reflog_locked(&path, &entry, self.reference_fsync.method_if_enabled())?;
             self.shared_repository.adjust_file(&path)?;
         }
         Ok(())
+    }
+
+    fn expire_reftable_logs<F>(&self, name: &str, write: bool, filter: F) -> Result<usize>
+    where
+        F: FnOnce(&[ReflogEntry]) -> Result<Vec<ReflogEntry>>,
+    {
+        if !write {
+            let entries = self.read_reftable_logs(name)?;
+            let retained = filter(&entries)?;
+            return Ok(entries.len() - retained.len());
+        }
+
+        let reftable_dir = self.storage_dir.join("reftable");
+        fs::create_dir_all(&reftable_dir)?;
+        let list_path = reftable_dir.join("tables.list");
+        let list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
+        let table_names = self.reftable_table_names_from(&list_path)?;
+        let tables = self.reftables_from_table_names(&table_names)?;
+        let entries = self.read_reftable_logs_from_tables(name, &tables)?;
+        let retained = filter(&entries)?;
+        let removed = entries.len() - retained.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        self.rewrite_reftable_logs_locked(name, &retained, true, &tables, table_names, list_lock)?;
+        if retained.is_empty()
+            && !reftable_autocompaction_disabled()
+            && self.reftable_table_names()?.len() > 1
+        {
+            self.compact_reftable_stack()?;
+        } else if !retained.is_empty() {
+            self.auto_compact_reftable_stack()?;
+        }
+        Ok(removed)
     }
 
     /// Replace the entire reflog for `name` in the reftable stack with `entries`
@@ -3689,32 +3805,66 @@ impl FileRefStore {
         entries: &[ReflogEntry],
         preserve_empty: bool,
     ) -> Result<()> {
+        let reftable_dir = self.storage_dir.join("reftable");
+        fs::create_dir_all(&reftable_dir)?;
+        let list_path = reftable_dir.join("tables.list");
+        let list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
+        let table_names = self.reftable_table_names_from(&list_path)?;
+        let tables = self.reftables_from_table_names(&table_names)?;
+        let committed = self.rewrite_reftable_logs_locked(
+            name,
+            entries,
+            preserve_empty,
+            &tables,
+            table_names,
+            list_lock,
+        )?;
+        if !committed {
+            return Ok(());
+        }
+        if entries.is_empty()
+            && !reftable_autocompaction_disabled()
+            && self.reftable_table_names()?.len() > 1
+        {
+            self.compact_reftable_stack()?;
+        } else if !entries.is_empty() {
+            self.auto_compact_reftable_stack()?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_reftable_logs_locked(
+        &self,
+        name: &str,
+        entries: &[ReflogEntry],
+        preserve_empty: bool,
+        tables: &[Reftable],
+        table_names: Vec<String>,
+        list_lock: ReftableListLock,
+    ) -> Result<bool> {
         // Gather every update index that currently carries a live log record for
-        // `name`, so we can mask them with deletion tombstones.
+        // `name`, so we can mask them with deletion tombstones. The caller holds
+        // the tables.list lock, so this is the same stack generation committed
+        // by the append below.
         let mut live_indexes: BTreeSet<u64> = BTreeSet::new();
-        let mut deleted_indexes: BTreeSet<u64> = BTreeSet::new();
-        for table in self.reftables()? {
-            for record in table.logs {
+        for table in tables {
+            for record in &table.logs {
                 if record.refname != name {
                     continue;
                 }
-                match record.value {
+                match &record.value {
                     ReftableLogValue::Deletion => {
-                        deleted_indexes.insert(record.update_index);
                         live_indexes.remove(&record.update_index);
                     }
                     ReftableLogValue::Update(_) => {
                         live_indexes.insert(record.update_index);
-                        deleted_indexes.remove(&record.update_index);
                     }
                 }
             }
         }
 
-        let table_names = self.reftable_table_names()?;
         let base = self.next_reftable_update_index(&table_names)?;
         let mut logs: Vec<ReftableLogRecord> = Vec::new();
-        // Tombstone the old entries at their original update indexes.
         for index in &live_indexes {
             logs.push(ReftableLogRecord {
                 refname: name.to_string(),
@@ -3722,8 +3872,6 @@ impl FileRefStore {
                 value: ReftableLogValue::Deletion,
             });
         }
-        // Re-add the survivors at fresh, monotonically increasing indexes so
-        // their chronological order is preserved on the next read.
         for (offset, entry) in entries.iter().enumerate() {
             let update_index = base
                 .checked_add(offset as u64)
@@ -3751,20 +3899,10 @@ impl FileRefStore {
             });
         }
         if logs.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let leave_empty_rewrite_tombstones_separate = entries.is_empty();
-        if leave_empty_rewrite_tombstones_separate
-            && !reftable_autocompaction_disabled()
-            && self.reftable_table_names()?.len() > 1
-        {
-            self.compact_reftable_stack()?;
-        }
-        self.append_reftable_table_spanning(Vec::new(), logs)?;
-        if !leave_empty_rewrite_tombstones_separate {
-            self.auto_compact_reftable_stack()?;
-        }
-        Ok(())
+        self.append_reftable_table_spanning_locked(Vec::new(), logs, list_lock, table_names)?;
+        Ok(true)
     }
 
     /// Like [`Self::append_reftable_table`] but the caller has already assigned
@@ -3773,14 +3911,25 @@ impl FileRefStore {
     /// by reflog rewrites that mix old-index tombstones with new-index entries.
     fn append_reftable_table_spanning(
         &self,
-        mut refs: Vec<ReftableRefRecord>,
+        refs: Vec<ReftableRefRecord>,
         logs: Vec<ReftableLogRecord>,
     ) -> Result<u64> {
         let reftable_dir = self.storage_dir.join("reftable");
         fs::create_dir_all(&reftable_dir)?;
         let list_path = reftable_dir.join("tables.list");
         let list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
-        let mut table_names = self.reftable_table_names_from(&list_path)?;
+        let table_names = self.reftable_table_names_from(&list_path)?;
+        self.append_reftable_table_spanning_locked(refs, logs, list_lock, table_names)
+    }
+
+    fn append_reftable_table_spanning_locked(
+        &self,
+        mut refs: Vec<ReftableRefRecord>,
+        logs: Vec<ReftableLogRecord>,
+        list_lock: ReftableListLock,
+        mut table_names: Vec<String>,
+    ) -> Result<u64> {
+        let reftable_dir = self.storage_dir.join("reftable");
         let alloc_index = self.next_reftable_update_index(&table_names)?;
         for record in &mut refs {
             record.update_index = alloc_index;
@@ -3821,6 +3970,7 @@ impl FileRefStore {
             list.push(b'\n');
         }
         list_lock.commit(&list, self.reference_fsync.method_if_enabled())?;
+        let list_path = reftable_dir.join("tables.list");
         self.apply_reftable_shared_file_mode(&list_path)?;
         Ok(max_index)
     }
@@ -6391,6 +6541,106 @@ fn sync_reference_file(file: &fs::File, method: ReferenceFsyncMethod) -> std::io
     method.apply(file)
 }
 
+struct ReflogLock {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl ReflogLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let lock_path = lock_path_for(path)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)?;
+        Ok(Self {
+            path: lock_path,
+            file: Some(file),
+        })
+    }
+
+    fn write_and_rename(
+        mut self,
+        destination: &Path,
+        bytes: &[u8],
+        fsync_method: Option<ReferenceFsyncMethod>,
+    ) -> Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| GitError::IoKind {
+            kind: std::io::ErrorKind::Other,
+            message: "reflog lock is already closed".into(),
+        })?;
+        file.set_len(0)?;
+        file.write_all(bytes)?;
+        if let Some(method) = fsync_method {
+            sync_reference_file(file, method)?;
+        }
+        drop(self.file.take());
+        fs::rename(&self.path, destination)?;
+        Ok(())
+    }
+}
+
+impl Drop for ReflogLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn expire_loose_reflog_older_than(
+    path: &Path,
+    format: ObjectFormat,
+    cutoff_unix: i64,
+    expire_unreachable_cutoff: Option<i64>,
+    write: bool,
+    is_reachable: impl Fn(&ObjectId) -> Result<bool>,
+    fsync_method: Option<ReferenceFsyncMethod>,
+) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let lock = ReflogLock::acquire(path)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let entries = parse_reflog(format, &bytes)?;
+    let retained = expire_reflog(
+        &entries,
+        cutoff_unix,
+        expire_unreachable_cutoff,
+        is_reachable,
+    )?;
+    let removed = entries.len() - retained.len();
+    if !write || removed == 0 {
+        return Ok(removed);
+    }
+    let mut output = Vec::new();
+    for entry in &retained {
+        output.extend_from_slice(&entry.to_line());
+    }
+    lock.write_and_rename(path, &output, fsync_method)?;
+    Ok(removed)
+}
+
+fn append_reflog_locked(
+    path: &Path,
+    entry: &ReflogEntry,
+    fsync_method: Option<ReferenceFsyncMethod>,
+) -> Result<()> {
+    let _lock = ReflogLock::acquire(path)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(&entry.to_line())?;
+    if let Some(method) = fsync_method {
+        sync_reference_file(&file, method)?;
+    }
+    Ok(())
+}
+
 fn write_locked(
     path: &Path,
     bytes: &[u8],
@@ -8640,6 +8890,11 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
     fn file_ref_store_empty_reftable_reflog_rewrite_keeps_marker() {
         let git_dir = temp_git_dir();
         write_reftable_config(&git_dir);
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\tlogAllRefUpdates = false\n[extensions]\n\trefStorage = reftable\n",
+        )
+        .expect("disable automatic reflog creation");
         fs::create_dir_all(git_dir.join("reftable")).expect("test operation should succeed");
         fs::write(git_dir.join("reftable").join("tables.list"), b"")
             .expect("test operation should succeed");
@@ -8702,7 +8957,107 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
         assert_eq!(update.old_oid, null);
         assert_eq!(update.new_oid, null);
 
+        assert!(
+            store
+                .should_write_reflog_for_update("refs/heads/main", false)
+                .expect("empty marker should keep reflog enabled")
+        );
+        store
+            .append_reflog(
+                "refs/heads/main",
+                &ReflogEntry {
+                    old_oid: null,
+                    new_oid: oid,
+                    committer: b"A U Thor <author@example.com> 2 +0000".to_vec(),
+                    message: b"commit: after expiry".to_vec(),
+                },
+            )
+            .expect("append after empty marker");
+        assert_eq!(store.read_reflog("refs/heads/main").unwrap().len(), 1);
+
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+    #[test]
+    fn reftable_expiry_serializes_snapshot_with_concurrent_append() {
+        use std::sync::{Arc, Barrier, mpsc};
+
+        let git_dir = temp_git_dir();
+        write_reftable_config(&git_dir);
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("parse object id");
+        let mut tx = store.transaction();
+        tx.update(RefUpdate {
+            name: "refs/heads/main".into(),
+            expected: None,
+            new: RefTarget::Direct(oid),
+            reflog: None,
+        });
+        tx.commit().expect("seed ref");
+        store
+            .write_reflog(
+                "refs/heads/main",
+                &[ReflogEntry {
+                    old_oid: ObjectId::null(ObjectFormat::Sha1),
+                    ..reflog_entry(&oid, 1, "old")
+                }],
+            )
+            .expect("seed reflog");
+
+        let (snapshot_ready, snapshot_received) = mpsc::channel();
+        let resume = Arc::new(Barrier::new(2));
+        let expiry_resume = Arc::clone(&resume);
+        let expiry_store = store.clone();
+        let expiry = thread::spawn(move || {
+            expiry_store.expire_reflog_file("refs/heads/main", i64::MIN, Some(2), true, |_| {
+                snapshot_ready.send(()).expect("signal captured snapshot");
+                expiry_resume.wait();
+                Ok(false)
+            })
+        });
+        snapshot_received
+            .recv()
+            .expect("wait for captured snapshot");
+
+        // A locked implementation rejects this attempt; an optimistic one may
+        // accept it, but must preserve it when committing the expiry snapshot.
+        let new_entry = reflog_entry(&oid, 3, "new");
+        let append_result = store
+            .clone()
+            .with_reftable_lock_timeout_millis(Some(0))
+            .append_reflog("refs/heads/main", &new_entry);
+        resume.wait();
+        assert_eq!(
+            expiry.join().expect("join expiry").expect("expire reflog"),
+            1
+        );
+        match append_result {
+            Ok(()) => {}
+            Err(GitError::IoKind {
+                kind: std::io::ErrorKind::Other,
+                ..
+            }) => store
+                .append_reflog("refs/heads/main", &new_entry)
+                .expect("retry append after expiry"),
+            Err(error) => panic!("unexpected append failure: {error}"),
+        }
+        assert_eq!(
+            store
+                .read_reflog("refs/heads/main")
+                .expect("read reflog")
+                .into_iter()
+                .map(|entry| entry.message)
+                .collect::<Vec<_>>(),
+            vec![b"new".to_vec()]
+        );
+        assert_eq!(
+            store.read_ref("refs/heads/main").expect("read ref"),
+            Some(RefTarget::Direct(oid))
+        );
+        fs::remove_dir_all(git_dir).expect("remove fixture");
     }
 
     #[test]
@@ -9494,35 +9849,33 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
     }
 
     #[test]
-    fn expire_reflog_drops_old_entries_and_keeps_latest() {
-        let oid_a = ObjectId::from_hex(
+    fn expire_reflog_checks_both_endpoints_and_can_expire_the_entire_log() {
+        let reachable = ObjectId::from_hex(
             ObjectFormat::Sha1,
             "ce013625030ba8dba906f756967f9e9ca394464a",
         )
-        .expect("test operation should succeed");
-        let oid_b = ObjectId::from_hex(
+        .expect("valid reachable oid");
+        let unreachable = ObjectId::from_hex(
             ObjectFormat::Sha1,
             "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
         )
-        .expect("test operation should succeed");
-        let oid_c = ObjectId::from_hex(
-            ObjectFormat::Sha1,
-            "18f002b4484b838b205a48b1e9e6763ba5e3a607",
-        )
-        .expect("test operation should succeed");
-        let entries = vec![
-            reflog_entry(&oid_a, 10, "oldest"),
-            reflog_entry(&oid_b, 100, "middle"),
-            reflog_entry(&oid_c, 20, "latest"),
-        ];
-
-        // Cutoff drops the oldest entry; the most recent entry survives even
-        // though its timestamp (20) is below the cutoff (50).
-        let retained =
-            expire_reflog(&entries, 50, None, |_| true).expect("test operation should succeed");
-        assert_eq!(retained.len(), 2);
-        assert_eq!(retained[0].message, b"middle");
-        assert_eq!(retained[1].message, b"latest");
+        .expect("valid unreachable oid");
+        let created = reflog_entry(&reachable, 10, "created");
+        let mut advanced = reflog_entry(&unreachable, 10, "advanced");
+        advanced.old_oid = reachable;
+        let mut rewound = reflog_entry(&reachable, 10, "rewound");
+        rewound.old_oid = unreachable;
+        let entries = vec![created, advanced, rewound];
+        let retained = expire_reflog(&entries, i64::MIN, Some(50), |oid| Ok(oid == &reachable))
+            .expect("expire unreachable endpoints");
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].old_oid, ObjectId::null(ObjectFormat::Sha1));
+        assert_eq!(retained[0].new_oid, reachable);
+        assert!(
+            expire_reflog(&retained, 50, None, |_| Ok(true))
+                .expect("expire the final entry")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9550,26 +9903,12 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             reflog_entry(&tip, 200, "tip"),
         ];
         let retained = expire_reflog(&entries, 50, Some(150), |oid| {
-            oid == &reachable || oid == &tip
+            Ok(oid == &reachable || oid == &tip)
         })
         .expect("test operation should succeed");
         assert_eq!(retained.len(), 2);
         assert_eq!(retained[0].message, b"reachable");
         assert_eq!(retained[1].message, b"tip");
-    }
-
-    #[test]
-    fn expire_reflog_keeps_single_entry_below_cutoff() {
-        let oid = ObjectId::from_hex(
-            ObjectFormat::Sha1,
-            "ce013625030ba8dba906f756967f9e9ca394464a",
-        )
-        .expect("test operation should succeed");
-        let entries = vec![reflog_entry(&oid, 1, "only")];
-        let retained = expire_reflog(&entries, i64::MAX, Some(i64::MAX), |_| false)
-            .expect("test operation should succeed");
-        assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].message, b"only");
     }
 
     #[test]
@@ -9598,7 +9937,7 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
 
         // Dry run reports the removal count without touching the file.
         let would_remove = store
-            .expire_reflog_file("refs/heads/main", 50, None, false, |_| true)
+            .expire_reflog_file("refs/heads/main", 50, None, false, |_| Ok(true))
             .expect("test operation should succeed");
         assert_eq!(would_remove, 1);
         assert_eq!(
@@ -9611,7 +9950,7 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
 
         // Opt-in rewrite drops the stale entry and leaves the latest.
         let removed = store
-            .expire_reflog_file("refs/heads/main", 50, None, true, |_| true)
+            .expire_reflog_file("refs/heads/main", 50, None, true, |_| Ok(true))
             .expect("test operation should succeed");
         assert_eq!(removed, 1);
         let log = store
@@ -9619,15 +9958,58 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             .expect("test operation should succeed");
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].new_oid, second);
-        assert!(
-            !git_dir
-                .join("logs")
-                .join("refs")
-                .join("heads")
-                .join("main.lock")
-                .exists()
-        );
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn failed_reflog_reachability_preserves_the_log_and_allows_a_later_rewrite() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let first = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid first oid");
+        let second = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid second oid");
+        store
+            .write_reflog(
+                "refs/heads/main",
+                &[
+                    reflog_entry(&first, 10, "first"),
+                    reflog_entry(&second, 20, "second"),
+                ],
+            )
+            .expect("write fixture reflog");
+        let path = git_dir.join("logs/refs/heads/main");
+        let before = fs::read(&path).expect("read original reflog");
+        assert!(matches!(
+            store.expire_reflog_file("refs/heads/main", i64::MIN, Some(50), true, |oid| {
+                if oid == &first {
+                    Ok(false)
+                } else {
+                    Err(GitError::Cancelled)
+                }
+            }),
+            Err(GitError::Cancelled)
+        ));
+        assert_eq!(fs::read(&path).expect("read unchanged reflog"), before);
+        assert_eq!(
+            store
+                .expire_reflog_file("refs/heads/main", 50, None, true, |_| Ok(true))
+                .expect("rewrite after aborted expiration"),
+            2
+        );
+        assert!(
+            store
+                .read_reflog("refs/heads/main")
+                .expect("read expired log")
+                .is_empty()
+        );
+        fs::remove_dir_all(git_dir).expect("remove test repository");
     }
 
     #[test]

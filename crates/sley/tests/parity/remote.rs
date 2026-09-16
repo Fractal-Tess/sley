@@ -166,6 +166,7 @@ fn serve_pack(mut stream: TcpStream, body: &Mutex<Vec<u8>>) {
 
 fn fetch_options() -> FetchOptions {
     FetchOptions {
+        include_remote_head: false,
         policy: Default::default(),
         quiet: true,
         progress: None,
@@ -379,13 +380,14 @@ fn packfile_uris_fetch_object_set_and_ref_match_git_2_55() {
                 responses: Arc::clone(&responses),
             };
             repository
-                .fetch_with_http_client(
+                .fetch_with_clients(
                     "http://fixture.invalid/repo.git",
                     &["refs/heads/main:refs/remotes/origin/main".into()],
                     fetch_options(),
                     &mut NoCredentials,
                     &mut SilentProgress,
                     Some(&client),
+                    None,
                 )
                 .expect("Sley packfile-URI fetch");
             repository_state(&client_path)
