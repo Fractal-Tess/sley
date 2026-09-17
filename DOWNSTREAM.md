@@ -77,3 +77,4 @@ Create an annotated `gitadel-v<VERSION>` tag at the exact Sley commit used by ea
 - `gitadel-v0.6.1`: `ee45763e763c06b35748c8f951a40f4ae450c8fb`
 - `gitadel-v0.6.2`: `3b15510590bc843f8382aca950744d44d9a8d0e8`
 - `gitadel-v0.7.0`: `3b15510590bc843f8382aca950744d44d9a8d0e8` (unchanged Sley code; Gitadel CLI authentication and executable-name release)
+- `gitadel-v0.7.1`: `3b15510590bc843f8382aca950744d44d9a8d0e8` (unchanged Sley code; Gitadel Docker packaging release)
