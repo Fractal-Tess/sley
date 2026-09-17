@@ -1398,6 +1398,7 @@ where
         gitmodules_found: HashSet::new(),
         gitattributes_found: HashSet::new(),
         cancelled: false,
+        walk_stack: Vec::new(),
     };
     let roots = roots.into_iter().collect::<Vec<_>>();
     let object_ids = object_ids.into_iter().collect::<Vec<_>>();
@@ -1478,6 +1479,9 @@ struct FsckChecker<'a, R> {
     /// though it parses fine as a plain blob.
     gitattributes_found: HashSet<ObjectId>,
     cancelled: bool,
+    /// Explicit depth-first traversal stack. Parsed frames keep traversal off
+    /// the native call stack regardless of graph depth.
+    walk_stack: Vec<WalkFrame>,
 }
 
 #[derive(Clone)]
@@ -1490,6 +1494,26 @@ enum ObjectRead {
     Fresh(Arc<EncodedObject>),
     Seen(ObjectType),
     Missing(String),
+}
+
+enum WalkFrame {
+    Commit {
+        source_name: Option<String>,
+        source: ObjectLink,
+        tree: Option<ObjectLink>,
+        parents: Vec<ObjectId>,
+        next_parent: usize,
+    },
+    Tree {
+        oid: ObjectId,
+        source_name: Option<String>,
+        source: ObjectLink,
+        entries: Vec<sley_object::TreeEntry>,
+    },
+    Tag {
+        source: ObjectLink,
+        target: ObjectLink,
+    },
 }
 
 impl<R> FsckChecker<'_, R>
@@ -1579,16 +1603,17 @@ where
         };
         if reachable {
             self.check_loaded_object(oid, &object);
-            return;
+        } else if !self.check_loaded_object_content(oid, &object, false) {
+            // Unreachable commits and trees are walked for broken-link
+            // diagnostics, but the initial unreachable object is not inserted
+            // into `checked`, matching the historical walk. Tags and blobs are
+            // content-checked only, as in the original fsck walk.
+            if matches!(object.object_type, ObjectType::Commit | ObjectType::Tree) {
+                self.push_object_frame(oid, &object);
+            }
         }
-        if self.check_loaded_object_content(oid, &object, false) {
-            return;
-        }
-        match object.object_type {
-            ObjectType::Commit => self.check_commit(oid, &object.body),
-            ObjectType::Tree => self.check_tree(oid, &object.body),
-            ObjectType::Tag | ObjectType::Blob => {}
-        }
+        drop(object);
+        self.drain_walk();
     }
 
     fn check_loaded_object(&mut self, oid: ObjectId, object: &EncodedObject) {
@@ -1598,13 +1623,90 @@ where
         if self.check_loaded_object_content(oid, object, true) {
             return;
         }
+        self.push_object_frame(oid, object);
+    }
 
-        match object.object_type {
-            ObjectType::Commit => self.check_commit(oid, &object.body),
-            ObjectType::Tree => self.check_tree(oid, &object.body),
-            ObjectType::Tag => self.check_tag(oid, &object.body),
-            ObjectType::Blob => {}
-        }
+    fn push_object_frame(&mut self, oid: ObjectId, object: &EncodedObject) {
+        let source_name = self.object_names.get(&oid).cloned();
+        let source = ObjectLink {
+            object_type: object.object_type,
+            oid,
+        };
+        let frame = match object.object_type {
+            ObjectType::Commit => {
+                // Content checks already ran; for the link walk we tolerate a
+                // strict parse failure (the content checker reported specifics).
+                let Ok(commit) = Commit::parse_ref(self.format, &object.body) else {
+                    if self.connectivity_only {
+                        self.error_bits |= ERROR_OBJECT;
+                        self.issues.push(FsckIssue::error(format!(
+                            "{oid}: object corrupt or missing"
+                        )));
+                    }
+                    return;
+                };
+                if let Some(name) = &source_name {
+                    self.object_names
+                        .entry(commit.tree)
+                        .or_insert_with(|| format!("{name}:"));
+                }
+                WalkFrame::Commit {
+                    source_name,
+                    source,
+                    tree: Some(ObjectLink {
+                        object_type: ObjectType::Tree,
+                        oid: commit.tree,
+                    }),
+                    parents: sley_odb::grafted_parents(self.reader, &oid, commit.parents),
+                    next_parent: 0,
+                }
+            }
+            ObjectType::Tree => {
+                let Ok(mut entries) = TreeEntries::new(self.format, &object.body)
+                    .map(|entry| entry.map(sley_object::TreeEntry::from))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                else {
+                    // The content checker already reported badTree/nullSha1/etc.
+                    if self.connectivity_only {
+                        self.error_bits |= ERROR_OBJECT;
+                        self.issues.push(FsckIssue::error(format!(
+                            "{oid}: object corrupt or missing"
+                        )));
+                    }
+                    return;
+                };
+                entries.reverse();
+                WalkFrame::Tree {
+                    oid,
+                    source_name,
+                    source,
+                    entries,
+                }
+            }
+            ObjectType::Tag => {
+                let Ok(tag) = Tag::parse_ref(self.format, &object.body) else {
+                    if self.connectivity_only {
+                        self.error_bits |= ERROR_OBJECT;
+                        self.issues.push(FsckIssue::error(format!(
+                            "{oid}: object corrupt or missing"
+                        )));
+                    }
+                    return;
+                };
+                if let Some(name) = source_name {
+                    self.object_names.entry(tag.object).or_insert(name);
+                }
+                WalkFrame::Tag {
+                    source,
+                    target: ObjectLink {
+                        object_type: tag.object_type,
+                        oid: tag.object,
+                    },
+                }
+            }
+            ObjectType::Blob => return,
+        };
+        self.walk_stack.push(frame);
     }
 
     fn check_loaded_object_content(
@@ -1658,8 +1760,6 @@ where
                 content::Severity::Warn => "warning in",
                 content::Severity::Ignore => continue,
             };
-            // git emits some raw `error: <msg>` stderr lines (e.g. tree-walk's
-            // "empty filename in tree entry") *before* the formatted finding.
             if let Some(raw) = &f.raw_stderr {
                 self.issues
                     .push(FsckIssue::content_error(format!("error: {raw}")));
@@ -1681,126 +1781,106 @@ where
             };
             self.issues.push(issue);
         }
-
-        // If a structural (fatal) content problem stopped parsing, do not also
-        // run the link walk — git aborts the object too.
-        if had_fatal {
-            return true;
-        }
-        false
+        had_fatal
     }
 
-    fn check_commit(&mut self, oid: ObjectId, body: &[u8]) {
-        // Content checks already ran; for the link walk we tolerate a strict
-        // parse failure (the content checker reported the specifics).
-        let Ok(commit) = Commit::parse_ref(self.format, body) else {
-            if self.connectivity_only {
-                self.error_bits |= ERROR_OBJECT;
-                self.issues.push(FsckIssue::error(format!(
-                    "{oid}: object corrupt or missing"
-                )));
-            }
-            return;
-        };
-        let source_name = self.object_names.get(&oid).cloned();
-        let source = ObjectLink {
-            object_type: ObjectType::Commit,
-            oid,
-        };
-        if let Some(name) = &source_name {
-            self.object_names
-                .entry(commit.tree)
-                .or_insert_with(|| format!("{name}:"));
-        }
-        self.check_object_link(
-            Some(source.clone()),
-            ObjectLink {
-                object_type: ObjectType::Tree,
-                oid: commit.tree,
-            },
-        );
-        for (idx, parent) in sley_odb::grafted_parents(self.reader, &oid, commit.parents)
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(name) = &source_name {
-                let suffix = if idx == 0 {
-                    "^".to_string()
-                } else {
-                    format!("^{}", idx + 1)
+    /// Drain the explicit DFS stack. A frame is kept on the heap-backed stack
+    /// while its next edge is checked, replacing recursive native calls.
+    fn drain_walk(&mut self) {
+        while let Some(mut frame) = self.walk_stack.pop() {
+            let next = match &mut frame {
+                WalkFrame::Commit {
+                    source,
+                    tree,
+                    parents,
+                    next_parent,
+                    source_name,
+                    ..
+                } => {
+                    if let Some(tree) = tree.take() {
+                        Some((Some(*source), tree))
+                    } else if *next_parent < parents.len() {
+                        let idx = *next_parent;
+                        *next_parent += 1;
+                        let parent = parents[idx];
+                        if let Some(name) = source_name {
+                            let suffix = if idx == 0 {
+                                "^".to_string()
+                            } else {
+                                format!("^{}", idx + 1)
+                            };
+                            self.object_names
+                                .entry(parent)
+                                .or_insert_with(|| format!("{name}{suffix}"));
+                        }
+                        Some((
+                            Some(*source),
+                            ObjectLink {
+                                object_type: ObjectType::Commit,
+                                oid: parent,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                WalkFrame::Tree {
+                    oid,
+                    source,
+                    source_name,
+                    entries,
+                } => {
+                    let mut next = None;
+                    while let Some(entry) = entries.pop() {
+                        let is_symlink = entry.mode == 0o120000;
+                        self.check_tree_dotfile_entry(*oid, &entry.name, entry.oid, is_symlink);
+                        if entry.oid.is_null() || entry.mode == 0o160000 {
+                            continue;
+                        }
+                        if let Some(name) = source_name {
+                            let entry_name = String::from_utf8_lossy(&entry.name);
+                            self.object_names
+                                .entry(entry.oid)
+                                .or_insert_with(|| format!("{name}{entry_name}"));
+                        }
+                        next = Some((
+                            Some(*source),
+                            ObjectLink {
+                                object_type: fsck_tree_entry_object_type(entry.mode),
+                                oid: entry.oid,
+                            },
+                        ));
+                        break;
+                    }
+                    next
+                }
+                WalkFrame::Tag { source, target } => Some((Some(*source), *target)),
+            };
+            if let Some((source, link)) = next {
+                let has_more_edges = match &frame {
+                    WalkFrame::Commit {
+                        tree,
+                        parents,
+                        next_parent,
+                        ..
+                    } => tree.is_some() || *next_parent < parents.len(),
+                    WalkFrame::Tree { entries, .. } => !entries.is_empty(),
+                    WalkFrame::Tag { .. } => false,
                 };
-                self.object_names
-                    .entry(parent)
-                    .or_insert_with(|| format!("{name}{suffix}"));
+                if has_more_edges {
+                    self.walk_stack.push(frame);
+                }
+                self.check_object_link(source, link);
+                if self.cancelled {
+                    self.walk_stack.clear();
+                    return;
+                }
             }
-            self.check_object_link(
-                Some(source.clone()),
-                ObjectLink {
-                    object_type: ObjectType::Commit,
-                    oid: parent,
-                },
-            );
-        }
-    }
-
-    fn check_tree(&mut self, oid: ObjectId, body: &[u8]) {
-        let Ok(entries) =
-            TreeEntries::new(self.format, body).collect::<std::result::Result<Vec<_>, _>>()
-        else {
-            // The content checker already reported `badTree`/`nullSha1`/etc.
-            if self.connectivity_only {
-                self.error_bits |= ERROR_OBJECT;
-                self.issues.push(FsckIssue::error(format!(
-                    "{oid}: object corrupt or missing"
-                )));
-            }
-            return;
-        };
-        let source_name = self.object_names.get(&oid).cloned();
-        let source = ObjectLink {
-            object_type: ObjectType::Tree,
-            oid,
-        };
-        for entry in entries {
-            let entry_object_type = fsck_tree_entry_object_type(entry.mode);
-            let is_symlink = entry.mode == 0o120000;
-            self.check_tree_dotfile_entry(oid, entry.name, entry.oid, is_symlink);
-            // A null-sha entry is reported by the content checker as a warning;
-            // do not also walk it as a broken link (git skips null entries).
-            if entry.oid.is_null() {
-                continue;
-            }
-            // git's `fsck_walk_tree` skips gitlink (mode 160000) entries: a
-            // submodule commit lives in the submodule's own object store, not the
-            // superproject's, so it is never a broken link / missing object here.
-            if entry.mode == 0o160000 {
-                continue;
-            }
-            if let Some(name) = &source_name {
-                let entry_name = String::from_utf8_lossy(entry.name);
-                self.object_names
-                    .entry(entry.oid)
-                    .or_insert_with(|| format!("{name}{entry_name}"));
-            }
-            self.check_object_link(
-                Some(source.clone()),
-                ObjectLink {
-                    object_type: entry_object_type,
-                    oid: entry.oid,
-                },
-            );
         }
     }
 
     /// git's `fsck_tree` security check for the magic dotfiles, shared by the
-    /// both the reachable and unreachable (`check_tree`)
-    /// walks so the two can never drift. A symlinked `.gitmodules` /
-    /// `.gitattributes` / `.gitignore` / `.mailmap` is an attack vector and must
-    /// be rejected on *every* tree object regardless of reachability — git runs
-    /// `fsck_tree` over the whole object database, not just ref-reachable trees.
-    /// Centralising it here closes the regression where the dangling-object walk
-    /// (added in "Preserve fsck dangling tag diagnostics") recorded only the
-    /// non-symlink dotfile blobs and silently dropped the symlink rejection.
+    /// both the reachable and unreachable walks.
     fn check_tree_dotfile_entry(
         &mut self,
         oid: ObjectId,
@@ -1848,32 +1928,6 @@ where
                 ".mailmap is a symlink",
             );
         }
-    }
-
-    fn check_tag(&mut self, oid: ObjectId, body: &[u8]) {
-        // Content checks already ran; tolerate a strict parse failure here.
-        let Ok(tag) = Tag::parse_ref(self.format, body) else {
-            if self.connectivity_only {
-                self.error_bits |= ERROR_OBJECT;
-                self.issues.push(FsckIssue::error(format!(
-                    "{oid}: object corrupt or missing"
-                )));
-            }
-            return;
-        };
-        if let Some(name) = self.object_names.get(&oid).cloned() {
-            self.object_names.entry(tag.object).or_insert(name);
-        }
-        self.check_object_link(
-            Some(ObjectLink {
-                object_type: ObjectType::Tag,
-                oid,
-            }),
-            ObjectLink {
-                object_type: tag.object_type,
-                oid: tag.object,
-            },
-        );
     }
 
     fn report_content(
@@ -2531,7 +2585,7 @@ mod tests {
 
     #[test]
     fn fsck_reads_each_object_once_across_deep_shared_history() {
-        const COMMIT_COUNT: usize = 256;
+        const COMMIT_COUNT: usize = 20_000;
         let format = ObjectFormat::Sha1;
         let db = ObjectDatabase::new(format);
         let blob = db
@@ -2580,6 +2634,123 @@ mod tests {
             reader.reads.load(Ordering::Relaxed),
             COMMIT_COUNT + 2,
             "every commit plus the shared tree and blob must be read exactly once"
+        );
+    }
+
+    #[test]
+    fn fsck_walks_deep_tree_and_annotated_tag_chains_without_native_recursion() {
+        const TREE_DEPTH: usize = 10_000;
+        const TAG_DEPTH: usize = 10_000;
+        let format = ObjectFormat::Sha1;
+        let db = ObjectDatabase::new(format);
+        let blob = db
+            .write_object(EncodedObject::new(ObjectType::Blob, b"leaf\n".to_vec()))
+            .expect("write leaf blob");
+
+        let mut tree_target = blob;
+        for depth in 0..TREE_DEPTH {
+            tree_target = db
+                .write_object(EncodedObject::new(
+                    ObjectType::Tree,
+                    Tree {
+                        entries: vec![TreeEntry {
+                            mode: if depth == 0 { 0o100644 } else { 0o040000 },
+                            name: BString::from(format!("entry{depth}").into_bytes()),
+                            oid: tree_target,
+                        }],
+                    }
+                    .write(),
+                ))
+                .expect("write nested tree");
+        }
+
+        let mut tag_target = tree_target;
+        let mut tag_target_type = ObjectType::Tree;
+        for depth in 0..TAG_DEPTH {
+            tag_target = db
+                .write_object(EncodedObject::new(
+                    ObjectType::Tag,
+                    Tag {
+                        object: tag_target,
+                        object_type: tag_target_type,
+                        name: format!("tag{depth}").into_bytes(),
+                        tagger: Some(b"A <a@example.invalid> 0 +0000".to_vec()),
+                        message: b"nested\n".to_vec(),
+                        raw_body: None,
+                    }
+                    .write(),
+                ))
+                .expect("write nested tag");
+            tag_target_type = ObjectType::Tag;
+        }
+
+        let reader = CountingReader {
+            inner: &db,
+            reads: AtomicUsize::new(0),
+        };
+        let report = fsck_objects(&reader, format, [tag_target], []);
+
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!(
+            reader.reads.load(Ordering::Relaxed),
+            TREE_DEPTH + TAG_DEPTH + 1,
+            "each nested tree/tag and the leaf must be read once"
+        );
+    }
+
+    #[test]
+    fn fsck_tree_continues_after_skipped_gitlink_entries() {
+        let format = ObjectFormat::Sha1;
+        let db = ObjectDatabase::new(format);
+        let missing_gitlink =
+            ObjectId::from_hex(format, "1111111111111111111111111111111111111111")
+                .expect("gitlink oid");
+        let missing_blob = ObjectId::from_hex(format, "2222222222222222222222222222222222222222")
+            .expect("blob oid");
+        let missing_gitlink_text = missing_gitlink.to_string();
+        let tree = db
+            .write_object(EncodedObject::new(
+                ObjectType::Tree,
+                Tree {
+                    entries: vec![
+                        TreeEntry {
+                            mode: 0o160000,
+                            name: BString::from(b"!submodule"),
+                            oid: missing_gitlink,
+                        },
+                        TreeEntry {
+                            mode: 0o120000,
+                            name: BString::from(b".gitignore"),
+                            oid: missing_blob,
+                        },
+                    ],
+                }
+                .write(),
+            ))
+            .expect("write tree");
+
+        let report = fsck_objects(&db, format, [tree], [tree]);
+
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message == format!("missing blob {missing_blob}")),
+            "the entry after the gitlink must still be checked: {report:?}"
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("gitignoreSymlink")),
+            "the later security check must still run: {report:?}"
+        );
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains(missing_gitlink_text.as_str())),
+            "gitlinks must remain outside this object store's walk: {report:?}"
         );
     }
 
