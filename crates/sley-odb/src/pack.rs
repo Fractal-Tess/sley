@@ -160,6 +160,12 @@ impl std::ops::Deref for PackData {
     }
 }
 
+impl AsRef<[u8]> for PackData {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 /// Load a pack file's bytes: memory-mapped when the `mmap` feature is on (falling
 /// back to a heap read if the map fails), otherwise read into the heap.
 #[cfg(feature = "mmap")]
@@ -1810,6 +1816,10 @@ impl FileObjectDatabase {
     }
 }
 impl ObjectReader for FileObjectDatabase {
+    fn open_reusable_pack(&self, path: &Path) -> Result<Arc<dyn PackIndexByteSource>> {
+        Ok(self.cached_pack_bytes(path)?)
+    }
+
     fn contains(&self, oid: &ObjectId) -> Result<bool> {
         FileObjectDatabase::contains(self, oid)
     }

@@ -4,7 +4,7 @@
 
 use sley_core::{GitError, MissingObjectContext, ObjectFormat, ObjectId, Result};
 use sley_object::{EncodedObject, ObjectType};
-use sley_pack::PackIndexEntry;
+use sley_pack::{PackIndexByteSource, PackIndexEntry};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,6 +80,12 @@ pub trait ObjectReader {
         _object_ids: &HashSet<ObjectId>,
     ) -> Result<Vec<ReusablePackCandidate>> {
         Ok(Vec::new())
+    }
+
+    /// Open a file-backed reuse candidate. Readers that already hold the pack
+    /// can share its backing bytes with the reuse validator.
+    fn open_reusable_pack(&self, path: &Path) -> Result<Arc<dyn PackIndexByteSource>> {
+        Ok(Arc::new(pack::load_pack_data(path)?))
     }
 
     /// Return the immediate on-disk delta base for `oid`, when the reader can

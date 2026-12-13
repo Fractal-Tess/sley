@@ -7,9 +7,9 @@ use sley_core::{
 };
 use sley_object::{Commit, EncodedObject, ObjectType, Tag, TreeEntries, tree_entry_object_type};
 use sley_pack::{
-    MultiPackIndex, PackBitmapIndex, PackBitmapWriter, PackFile, PackIndex, PackIndexEntry,
-    PackIndexViewData, PackInput, PackPlanningHints, PackWrite, PackWriteLimits, PackWriteOptions,
-    PackWriteSummary,
+    MultiPackIndex, PackBitmapIndex, PackBitmapWriter, PackFile, PackIndex, PackIndexByteSource,
+    PackIndexEntry, PackIndexViewData, PackInput, PackPlanningHints, PackWrite, PackWriteLimits,
+    PackWriteOptions, PackWriteSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -27,7 +27,7 @@ use crate::install::{
     RawPackInstallResult, RawPackInstaller, ReachablePackFile, ReachablePackWriteSummary,
 };
 use crate::loose::{LooseObjectStore, collect_loose_object_ids};
-use crate::pack::{FileObjectDatabase, PackData, load_pack_data};
+use crate::pack::FileObjectDatabase;
 use crate::registry::{read_incremental_midx_chain, repository_objects_dir};
 
 pub fn collect_reachable_object_ids<R, I>(
@@ -1015,7 +1015,7 @@ struct SelectedReusableEntry {
 #[derive(Debug)]
 enum ReusablePackData {
     Bytes(Arc<[u8]>),
-    File(Arc<PackData>),
+    File(Arc<dyn PackIndexByteSource>),
 }
 
 impl std::ops::Deref for ReusablePackData {
@@ -1024,7 +1024,7 @@ impl std::ops::Deref for ReusablePackData {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Bytes(bytes) => bytes,
-            Self::File(data) => data,
+            Self::File(data) => data.as_bytes(),
         }
     }
 }
@@ -1045,7 +1045,7 @@ fn build_reachable_pack_objects_with_reuse<R: ObjectReader>(
     let candidates = reader.reusable_pack_candidates(&selected)?;
     let mut validated = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        if let Some(candidate) = validate_reusable_pack_candidate(format, candidate)? {
+        if let Some(candidate) = validate_reusable_pack_candidate(reader, format, candidate)? {
             validated.push(candidate);
         }
     }
@@ -1212,7 +1212,7 @@ where
     let candidates = reader.reusable_pack_candidates(&selected)?;
     let mut validated = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        if let Some(candidate) = validate_reusable_pack_candidate(format, candidate)? {
+        if let Some(candidate) = validate_reusable_pack_candidate(reader, format, candidate)? {
             validated.push(candidate);
         }
     }
@@ -1355,14 +1355,15 @@ where
 }
 
 fn validate_reusable_pack_candidate(
+    reader: &impl ObjectReader,
     format: ObjectFormat,
     candidate: ReusablePackCandidate,
 ) -> Result<Option<ValidatedReusablePack>> {
     let pack = if let Some(path) = candidate.pack_path {
-        let Ok(data) = load_pack_data(&path) else {
+        let Ok(data) = reader.open_reusable_pack(&path) else {
             return Ok(None);
         };
-        Arc::new(ReusablePackData::File(Arc::new(data)))
+        Arc::new(ReusablePackData::File(data))
     } else {
         Arc::new(ReusablePackData::Bytes(candidate.pack))
     };
@@ -2165,6 +2166,20 @@ mod pack_reuse_tests {
             .expect("write source pack");
             assert_eq!(stored.delta_count, 1);
             source.install_pack(&stored).expect("install source pack");
+
+            let selected = HashSet::from([base_oid, target_oid]);
+            let candidates = source
+                .reusable_pack_candidates(&selected)
+                .expect("candidates");
+            let [candidate] = candidates.as_slice() else {
+                panic!("expected exactly one reusable pack");
+            };
+            let path = candidate.pack_path.as_deref().expect("file-backed pack");
+            let cached = source.cached_pack_bytes(path).expect("cache source pack");
+            let validated = validate_reusable_pack_candidate(&source, format, candidate.clone())
+                .expect("validate candidate")
+                .expect("valid candidate");
+            assert_eq!(cached.as_ptr(), validated.pack.as_ptr());
 
             let build = build_reachable_pack_with_reuse_stats(
                 &source,
